@@ -524,6 +524,8 @@ static const char* const g_FieldNames[] = {
 	"MicroVideo.MotionPhotoMime",
 	"MaxApertureValue",
 	"MPImages",
+	"CompressedEXIF",
+	"CompressedXMP",
 };
 static_assert(sizeof(g_FieldNames)/sizeof(g_FieldNames[0]) == (size_t)FIELD_ID_COUNT,
 	"g_FieldNames must have exactly one entry per FieldID");
@@ -1183,7 +1185,10 @@ enum FileFormat {
 	FORMAT_UNKNOWN,
 	FORMAT_JPEG,
 	FORMAT_TIFF, // BigTIFF included
+	FORMAT_JXL, // JPEG XL container
+	FORMAT_JXL_CODESTREAM, // JPEG XL image data alone
 };
+static const uint8_t JXL_SIGNATURE[12] = {0, 0, 0, 12, 'J', 'X', 'L', ' ', 0x0d, 0x0a, 0x87, 0x0a};
 static FileFormat DetectFormat(const uint8_t* buf, unsigned len) {
 	if (len >= 2 && buf[0] == JM_START && buf[1] == JM_SOI)
 		return FORMAT_JPEG;
@@ -1192,6 +1197,10 @@ static FileFormat DetectFormat(const uint8_t* buf, unsigned len) {
 		if (version == 42 || version == 43)
 			return FORMAT_TIFF;
 	}
+	if (len >= 2 && buf[0] == 0xFF && buf[1] == 0x0A)
+		return FORMAT_JXL_CODESTREAM;
+	if (len >= sizeof(JXL_SIGNATURE) && std::equal(JXL_SIGNATURE, JXL_SIGNATURE+sizeof(JXL_SIGNATURE), buf))
+		return FORMAT_JXL;
 	return FORMAT_UNKNOWN;
 }
 
@@ -1207,6 +1216,9 @@ static bool ReadSource(EXIFSource& source, uint64_t offset, uint64_t length, std
 
 
 int EXIFInfo::parseFrom(std::istream& stream) {
+	return parseFrom(stream, NULL, NULL);
+}
+int EXIFInfo::parseFrom(std::istream& stream, EXIFDecompressor decompressor, void* userData) {
 	class EXIFStdStream : public EXIFStream {
 	public:
 		// 'head' are the 2 bytes already read from the stream
@@ -1271,11 +1283,14 @@ int EXIFInfo::parseFrom(std::istream& stream) {
 	if (end < position)
 		return PARSE_INVALID_JPEG;
 	EXIFStdSource source(stream, position - 2, end);
-	return parseFrom(source);
+	return parseFrom(source, decompressor, userData);
 }
 
 
 int EXIFInfo::parseFrom(const uint8_t* buf, unsigned len) {
+	return parseFrom(buf, len, NULL, NULL);
+}
+int EXIFInfo::parseFrom(const uint8_t* buf, unsigned len, EXIFDecompressor decompressor, void* userData) {
 	class EXIFStreamBuffer : public EXIFStream {
 	public:
 		explicit EXIFStreamBuffer(const uint8_t* buf, unsigned len)
@@ -1320,18 +1335,25 @@ int EXIFInfo::parseFrom(const uint8_t* buf, unsigned len) {
 		return parseFrom(stream);
 	}
 	EXIFSourceBuffer source(buf, len);
-	return parseFrom(source);
+	return parseFrom(source, decompressor, userData);
 }
 
 
 int EXIFInfo::parseFrom(EXIFSource& source) {
+	return parseFrom(source, NULL, NULL);
+}
+int EXIFInfo::parseFrom(EXIFSource& source, EXIFDecompressor decompressor, void* userData) {
 	clear();
 	std::vector<uint8_t> head;
-	if (!ReadSource(source, 0, std::min(source.GetSize(), (uint64_t)4), head))
+	if (!ReadSource(source, 0, std::min(source.GetSize(), (uint64_t)sizeof(JXL_SIGNATURE)), head))
 		return PARSE_INVALID_JPEG;
 	switch (DetectFormat(head.data(), (unsigned)head.size())) {
 	case FORMAT_TIFF:
 		return parseFromTIFFFile(source);
+	case FORMAT_JXL:
+		return parseFromJXLFile(source, decompressor, userData);
+	case FORMAT_JXL_CODESTREAM:
+		return PARSE_BARE_CODESTREAM;
 	case FORMAT_UNKNOWN:
 		return PARSE_INVALID_JPEG;
 	case FORMAT_JPEG:
@@ -1741,6 +1763,106 @@ int EXIFInfo::parseFromTIFFFile(EXIFSource& source) {
 		Fields |= FIELD_XMP;
 #endif // TINYEXIF_NO_XMP_SUPPORT
 	return PARSE_SUCCESS;
+}
+
+//
+// Parse a JPEG XL container (ISO/IEC 18181-2), a sequence of boxes:
+//  4 bytes: size of the box, header included; 1 if it is in the 8 bytes that follow the
+//           type, 0 if the box extends to the end of the file
+//  4 bytes: type
+// The metadata boxes can be before or after the ones holding the image, which are skipped
+// without being read:
+//  "Exif": see parseFromEXIFBox()
+//  "xml ": an XML document, most often the XMP packet
+//  "brob": the 4-byte type of another box, then its content, compressed with Brotli
+//
+int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor, void* userData) {
+	const unsigned MAX_BOXES = 65536; // an image can be split in many
+	const unsigned MAX_XML_BOXES = 8; // tried until one is XMP
+	const uint32_t MAX_BOX_SIZE = 16*1024*1024; // of a metadata box, both compressed and not
+	struct Box {
+		uint64_t offset, size; // of the content
+		bool compressed;
+		// Read the content, and decompress it if it has to be
+		int Read(EXIFSource& source, uint32_t maxSize, EXIFDecompressor decompressor, void* userData, std::vector<uint8_t>& data) const {
+			if (compressed && decompressor == NULL)
+				return PARSE_COMPRESSED_DATA;
+			if (size > maxSize || !ReadSource(source, offset, size, data))
+				return PARSE_CORRUPT_DATA;
+			if (compressed) {
+				std::vector<uint8_t> output;
+				if (!decompressor(data.data(), data.size(), output, maxSize, userData) || output.size() > maxSize)
+					return PARSE_CORRUPT_DATA;
+				data.swap(output);
+			}
+			return data.empty() ? PARSE_CORRUPT_DATA : PARSE_SUCCESS;
+		}
+	};
+	std::vector<Box> exifs, xmls;
+	const uint64_t fileSize(source.GetSize());
+	uint64_t position(sizeof(JXL_SIGNATURE));
+	std::vector<uint8_t> header;
+	// a malformed box ends the search, as the position of the next one is unknown; what was
+	// found before it is still good
+	for (unsigned i=0; i<MAX_BOXES && position<fileSize; ++i) {
+		if (!ReadSource(source, position, 8, header))
+			break;
+		uint64_t size(EntryParser::parse32(header.data(), false));
+		uint32_t headerSize(8);
+		uint32_t type(EntryParser::parse32(&header[4], false));
+		if (size == 1) {
+			if (!ReadSource(source, position + 8, 8, header))
+				break;
+			size = EntryParser::parse64(header.data(), false);
+			headerSize = 16;
+		} else
+		if (size == 0) {
+			size = fileSize - position;
+		}
+		if (size < headerSize || size > fileSize - position)
+			break;
+		Box box = {position + headerSize, size - headerSize, false};
+		if (type == 0x62726f62) { // "brob"
+			if (box.size < 4 || !ReadSource(source, box.offset, 4, header))
+				break;
+			type = EntryParser::parse32(header.data(), false);
+			box.offset += 4;
+			box.size -= 4;
+			box.compressed = true;
+		}
+		if (type == 0x45786966 && exifs.empty()) // "Exif"
+			exifs.push_back(box);
+		else
+		if (type == 0x786d6c20 && xmls.size() < MAX_XML_BOXES) // "xml "
+			xmls.push_back(box);
+		position += size;
+	}
+
+	// the EXIF first, wherever it is, as the XMP parser needs the camera maker
+	int error(PARSE_ABSENT_DATA);
+	std::vector<uint8_t> data;
+	for (const Box& box: exifs) {
+		int ret(box.Read(source, MAX_BOX_SIZE, decompressor, userData, data));
+		if (ret == PARSE_SUCCESS && (ret=parseFromEXIFBox(data.data(), (unsigned)data.size())) == PARSE_SUCCESS)
+			Fields |= FIELD_EXIF;
+		else
+			error = ret;
+		SetFieldIf(FIELD_ID_CompressedEXIF, ret == PARSE_COMPRESSED_DATA);
+	}
+#ifndef TINYEXIF_NO_XMP_SUPPORT
+	for (const Box& box: xmls) {
+		if (Fields & FIELD_XMP)
+			break;
+		int ret(box.Read(source, MAX_BOX_SIZE, decompressor, userData, data));
+		if (ret == PARSE_SUCCESS && (ret=parseFromXMPSegmentXML((const char*)data.data(), (unsigned)data.size())) == PARSE_SUCCESS)
+			Fields |= FIELD_XMP;
+		else
+		if (error == PARSE_ABSENT_DATA)
+			error = ret;
+		SetFieldIf(FIELD_ID_CompressedXMP, ret == PARSE_COMPRESSED_DATA);
+	}
+#endif // TINYEXIF_NO_XMP_SUPPORT
+	return (Fields & FIELD_ALL) ? (int)PARSE_SUCCESS : error;
 }
 
 //
