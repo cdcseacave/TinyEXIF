@@ -1957,17 +1957,44 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 		(document=document->FirstChildElement("rdf:Description")) == NULL)
 		return PARSE_ABSENT_DATA;
 
+	// The properties can be split among several rdf:Description elements, usually one per
+	// namespace, as exiftool and the Adobe toolkit write them; they all describe the same
+	// image, so they are searched in order as if they were one.
 	struct ParseXMP	{
-		// try yo fetch the value both from the attribute and child element
+		// the rdf:Description that follows the given one, NULL if it is the last;
+		// an element of any other name stands alone
+		static const tinyxml2::XMLElement* Next(const tinyxml2::XMLElement* document) {
+			return 0 == strcmp(document->Name(), "rdf:Description") ? document->NextSiblingElement("rdf:Description") : NULL;
+		}
+		// find the text of a property, stored either as an attribute or as a child element;
+		// NULL if there is none
+		static const char* Text(const tinyxml2::XMLElement* document, const char* name) {
+			for (; document != NULL; document = Next(document)) {
+				const char* const szAttribute(document->Attribute(name));
+				if (szAttribute != NULL)
+					return szAttribute;
+				const tinyxml2::XMLElement* const element(document->FirstChildElement(name));
+				if (element != NULL && element->GetText() != NULL)
+					return element->GetText();
+			}
+			return NULL;
+		}
+		// true if any of the descriptions is about the given subject
+		static bool IsAbout(const tinyxml2::XMLElement* document, const char* subject) {
+			for (; document != NULL; document = Next(document)) {
+				const char* const szAbout(document->Attribute("rdf:about"));
+				if (szAbout != NULL && 0 == strcasecmp(szAbout, subject))
+					return true;
+			}
+			return false;
+		}
+		// fetch the value both from the attribute and child element
 		// and parse if needed rational numbers stored as string fraction;
 		// only a finite result is stored: a zero denominator divides to inf or NaN
 		static bool Value(const tinyxml2::XMLElement* document, const char* name, double& value) {
-			const char* szAttribute = document->Attribute(name);
-			if (szAttribute == NULL) {
-				const tinyxml2::XMLElement* const element(document->FirstChildElement(name));
-				if (element == NULL || (szAttribute=element->GetText()) == NULL)
-					return false;
-			}
+			const char* const szAttribute(Text(document, name));
+			if (szAttribute == NULL)
+				return false;
 			std::vector<std::string> values;
 			Tools::strSplit(szAttribute, '/', values);
 			double numerator(0), denominator(0);
@@ -2003,12 +2030,9 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 		// the accurate answer where the two differ. Both collisions need a value at the
 		// very edge of the type to trigger and both fail towards "absent".
 		static bool Value(const tinyxml2::XMLElement* document, const char* name, uint32_t& value) {
-			const char* szAttribute = document->Attribute(name);
-			if (szAttribute == NULL) {
-				const tinyxml2::XMLElement* const element(document->FirstChildElement(name));
-				if (element == NULL || (szAttribute = element->GetText()) == NULL)
-					return false;
-			}
+			const char* const szAttribute(Text(document, name));
+			if (szAttribute == NULL)
+				return false;
 			// strtoull negates a negative input rather than rejecting it, so "-1" would
 			// come back as ULLONG_MAX and saturate onto the UINT32_MAX absence sentinel;
 			// a pixel count or a flag is never negative, so reject the sign outright
@@ -2029,12 +2053,9 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 		}
 		// same as previous function but with std::string
 		static bool Value(const tinyxml2::XMLElement* document, const char* name, std::string& value) {
-			const char* szAttribute = document->Attribute(name);
-			if (szAttribute == NULL) {
-				const tinyxml2::XMLElement* const element(document->FirstChildElement(name));
-				if (element == NULL || (szAttribute = element->GetText()) == NULL)
-					return false;
-			}
+			const char* const szAttribute(Text(document, name));
+			if (szAttribute == NULL)
+				return false;
 			value = std::string(szAttribute);
 			return true;
 		}
@@ -2057,7 +2078,9 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 			const char* const szDirectories[2] = {"Container:Directory", "GContainer:Directory"};
 			const char* const szItems[2] = {"Container:Item", "GContainer:Item"};
 			for (unsigned i=0; i<2; ++i) {
-				const tinyxml2::XMLElement* const directory(document->FirstChildElement(szDirectories[i]));
+				const tinyxml2::XMLElement* directory(NULL);
+				for (const tinyxml2::XMLElement* description(document); directory == NULL && description != NULL; description = Next(description))
+					directory = description->FirstChildElement(szDirectories[i]);
 				if (directory == NULL)
 					continue;
 				const tinyxml2::XMLElement* const seq(directory->FirstChildElement("rdf:Seq"));
@@ -2109,8 +2132,7 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 	}
 
 	// Try parsing the XMP content for supported maker's info.
-	const char* szAbout(document->Attribute("rdf:about"));
-	if (0 == strcasecmp(Make.c_str(), "DJI") || (szAbout != NULL && 0 == strcasecmp(szAbout, "DJI Meta Data"))) {
+	if (0 == strcasecmp(Make.c_str(), "DJI") || ParseXMP::IsAbout(document, "DJI Meta Data")) {
 		// the absolute altitude needs a GPS fix, and without one DJI marks it invalid
 		// through GpsStatus, as EXIF does through GPSStatus 'V'
 		std::string gpsStatus;
@@ -2218,7 +2240,7 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 	SetFieldIf(FIELD_ID_GPano_CroppedAreaTopPixels, ParseXMP::Value(document, "GPano:CroppedAreaTopPixels", GPano.CroppedAreaTopPixels));
 
 	// parse GCamera:MicroVideo
-	if (document->Attribute("GCamera:MicroVideo")) {
+	if (ParseXMP::Text(document, "GCamera:MicroVideo") != NULL) {
 		SetFieldIf(FIELD_ID_MicroVideo_HasMicroVideo, ParseXMP::Value(document, "GCamera:MicroVideo", MicroVideo.HasMicroVideo));
 		SetFieldIf(FIELD_ID_MicroVideo_MicroVideoVersion, ParseXMP::Value(document, "GCamera:MicroVideoVersion", MicroVideo.MicroVideoVersion));
 		SetFieldIf(FIELD_ID_MicroVideo_MicroVideoOffset, ParseXMP::Value(document, "GCamera:MicroVideoOffset", MicroVideo.MicroVideoOffset));
@@ -2227,7 +2249,7 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 	// deliberately not an "else" of the block above: the two write to disjoint fields, so a
 	// transitional file declaring both attributes reports both instead of losing one of them,
 	// and neither can overwrite the other's data
-	if (document->Attribute("GCamera:MotionPhoto")) {
+	if (ParseXMP::Text(document, "GCamera:MotionPhoto") != NULL) {
 		SetFieldIf(FIELD_ID_MicroVideo_HasMotionPhoto, ParseXMP::Value(document, "GCamera:MotionPhoto", MicroVideo.HasMotionPhoto));
 		// the container gives the video item's *length*; it is deliberately not stored in
 		// MicroVideoOffset, which is an offset from the end of the file - a different
