@@ -295,6 +295,9 @@ public:
 	bool IsSRational() const { return format == 10; }
 	bool IsFloat() const { return format == 11; }
 	bool IsUndefined() const { return format == 7; }
+	// tag 700 holds the XMP as BYTE, according to the XMP specification, or as UNDEFINED
+	static bool IsXMPFormat(uint16_t format) { return format == 1 || format == 7; }
+	bool IsXMP() const { return IsXMPFormat(format); }
 
 	std::string FetchString() const {
 		return parseString(buf, length, GetData(), tiff_header_start, len, alignIntel);
@@ -699,7 +702,7 @@ void EXIFInfo::parseIFDExif(EntryParser& parser) {
 		// per EXIF segment and repeated tags are skipped, so this runs at most twice per
 		// segment, and not at all once XMP was parsed from an earlier segment; the limit is
 		// that of a JPEG segment, for the blocks from other files, which can be larger
-		if (parser.IsUndefined() && parser.GetLength() <= UINT16_MAX && !(Fields & FIELD_XMP)) {
+		if (parser.IsXMP() && parser.GetLength() <= UINT16_MAX && !(Fields & FIELD_XMP)) {
 			const std::string strXML(parser.FetchString());
 			if (parseFromXMPSegmentXML(strXML.c_str(), (unsigned)strXML.length()) == PARSE_SUCCESS)
 				Fields |= FIELD_XMP;
@@ -1636,7 +1639,7 @@ public:
 		Block.assign(8, 0);
 		Block[0] = Block[1] = alignIntel ? 'I' : 'M';
 		Store(2, 42, 2);
-		const uint32_t ifd(CopyIFD(first_ifd, true));
+		const uint32_t ifd(CopyIFD(first_ifd, 0));
 		if (ifd == 0)
 			return PARSE_CORRUPT_DATA;
 		Store(4, ifd, 4);
@@ -1657,8 +1660,10 @@ private:
 		MAX_BLOCK_SIZE = 16*1024*1024 // of all copied values, without the XMP
 	};
 
-	// Copy an IFD to the end of the block and return its offset there, 0 if it can not be read
-	uint32_t CopyIFD(uint64_t offset, bool isFirst) {
+	// Copy an IFD to the end of the block and return its offset there, 0 if it can not be read;
+	// 'parent' is the tag that points to it, 0 for the first IFD
+	uint32_t CopyIFD(uint64_t offset, uint16_t parent) {
+		const bool isFirst(parent == 0);
 		// an entry is the tag, the format, the count of values, and the values or, if they
 		// do not fit, their offset; the last two are 4 bytes each, 8 in a BigTIFF
 		const uint32_t countSize(bigTIFF ? 8 : 2), entrySize(bigTIFF ? 20 : 12), offsetSize(bigTIFF ? 8 : 4);
@@ -1704,8 +1709,8 @@ private:
 				continue;
 			case 0x02bc:
 				// XMP: parsed on its own, after the block, for the precedence between the two
-				// to be the same as in a JPEG
-				if (XMP.empty() && !isInlined && size <= MAX_XMP_SIZE && !ReadSource(source, ParseOffset(inlined), size, XMP))
+				// to be the same as in a JPEG; the GPS IFD has no such tag
+				if (parent != 0x8825 && EntryParser::IsXMPFormat(format) && XMP.empty() && !isInlined && size <= MAX_XMP_SIZE && !ReadSource(source, ParseOffset(inlined), size, XMP))
 					XMP.clear();
 				continue;
 			case 0x8769:
@@ -1715,7 +1720,7 @@ private:
 				// not fit in a classic entry, whose 4 bytes must not be read as 8
 				const bool isPointer(count == 1 && isInlined && (format == 4 || format == 13 || format == 16 || format == 18));
 				const uint32_t sub_ifd(isFirst && isPointer ?
-					CopyIFD(valueSize == 8 ? EntryParser::parse64(inlined, alignIntel) : EntryParser::parse32(inlined, alignIntel), false) : 0);
+					CopyIFD(valueSize == 8 ? EntryParser::parse64(inlined, alignIntel) : EntryParser::parse32(inlined, alignIntel), tag) : 0);
 				if (sub_ifd == 0)
 					continue;
 				value.resize(4);

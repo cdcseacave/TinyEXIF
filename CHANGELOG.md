@@ -73,6 +73,10 @@ this project uses [Semantic Versioning](https://semver.org/).
   took a seek. It is now skipped by reading it.
 - `parseFromXMPSegmentXML()` with a null pointer and a length other than 0
   crashed; it now returns `PARSE_ABSENT_DATA`.
+- An XMP packet in tag 700 of an EXIF block is also read if its type is BYTE, the
+  one the XMP specification asks for, and not only UNDEFINED. This concerns JPEG
+  files with the packet inside the EXIF, which is rare, and the blocks given to
+  `parseFromEXIFSegment()`.
 
 ### Security
 - **CPU-exhaustion DoS via the attributes of an XMP element (CWE-407):** TinyXML2

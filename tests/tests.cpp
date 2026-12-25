@@ -782,6 +782,34 @@ static std::string Attributes(unsigned count) {
 	return attributes;
 }
 
+// Tag 700 is read from the first IFD and the Exif one, as BYTE or UNDEFINED, the same way
+// whatever holds the block
+static void TestXMPFormats() {
+	const std::string packet(XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:GimbalRollDegree='1'/>"));
+	for (uint16_t format=0; format<20; ++format)
+		for (int where=0; where<3; ++where) {
+			TIFFBuilder tiff(false, false);
+			TIFFBuilder::Tags image(1, tiff.Ascii(0x010f, "Maker"));
+			// (the count is right for the formats of 1 byte; the others are refused before it matters)
+			const TIFFBuilder::Tag xmp(tiff.Raw(0x02bc, format, Text(packet)));
+			if (where == 0)
+				image.push_back(xmp);
+			else
+				image.push_back(tiff.Integer(where == 1 ? 0x8769 : 0x8825, 4, tiff.AddIFD(TIFFBuilder::Tags(1, xmp))));
+			const Bytes& data(tiff.Finish(tiff.AddIFD(image)));
+			const std::string name("tag 700 " + std::to_string(where) + " " + std::to_string(format));
+			const bool isXMP(where < 2 && (format == 1 || format == 7));
+			const uint32_t fields(isXMP ? FIELD_XMP : FIELD_NA);
+			EXIFInfo info;
+			CHECK(Parse(data, info, name) == PARSE_SUCCESS && info.Fields == (FIELD_EXIF | fields), name + " tiff");
+			CHECK(Parse(MakeJPEG(data), info, name) == PARSE_SUCCESS && info.Fields == (FIELD_EXIF | fields), name + " jpeg");
+			CHECK(Parse(MakeJXL({MakeBox("Exif", EXIFBox(data))}), info, name) == PARSE_SUCCESS && info.Fields == (FIELD_EXIF | fields), name + " jxl");
+			info.clear();
+			CHECK(info.parseFromTIFFBlock(data.data(), (unsigned)data.size()) == PARSE_SUCCESS && info.Fields == fields, name + " block");
+			CHECK(info.HasField(FIELD_ID_GeoLocation_RollDegree) == isXMP && info.Make == "Maker", name + " block");
+		}
+}
+
 static void TestXMPLimits() {
 	const std::string roll("<rdf:Description rdf:about='DJI Meta Data' drone-dji:GimbalRollDegree='1'/>");
 	EXIFInfo info;
@@ -1033,6 +1061,7 @@ int main(int argc, const char** argv) {
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 	TestXMPDescriptions();
 	TestXMPMalformed();
+	TestXMPFormats();
 	TestXMPLimits();
 #endif // TINYEXIF_NO_XMP_SUPPORT
 	TestCorruptions(files);
