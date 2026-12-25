@@ -1310,6 +1310,9 @@ int EXIFInfo::parseFrom(std::istream& stream, EXIFDecompressor decompressor, voi
 			return size;
 		}
 		bool Read(uint64_t offset, uint8_t* data, unsigned length) override {
+			if (stream.bad())
+				return false;
+			stream.clear(); // a read that failed must not fail all the next ones
 			return stream.seekg((std::streamoff)(start + (std::streamoff)offset), std::ios::beg) &&
 				stream.read(reinterpret_cast<char*>(data), length);
 		}

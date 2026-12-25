@@ -295,14 +295,14 @@ static std::vector<File> MakeFiles() {
 
 //// reading files
 
-// A source that counts what is read, and can fail after a number of reads
+// A source that counts what is read, and can fail after a number of reads or only at one
 class TestSource : public EXIFSource {
 public:
 	uint64_t bytes;
-	unsigned reads, maxReads;
+	unsigned reads, maxReads, failedRead;
 	bool outOfRange;
-	explicit TestSource(const Bytes& _data, unsigned _maxReads=UINT32_MAX)
-		: bytes(0), reads(0), maxReads(_maxReads), outOfRange(false), data(_data) {}
+	explicit TestSource(const Bytes& _data, unsigned _maxReads=UINT32_MAX, unsigned _failedRead=0)
+		: bytes(0), reads(0), maxReads(_maxReads), failedRead(_failedRead), outOfRange(false), data(_data) {}
 	uint64_t GetSize() const override {
 		return data.size();
 	}
@@ -311,7 +311,7 @@ public:
 			outOfRange = true;
 			return false;
 		}
-		if (++reads > maxReads)
+		if (++reads > maxReads || reads == failedRead)
 			return false;
 		bytes += length;
 		std::copy(data.begin() + (std::ptrdiff_t)offset, data.begin() + (std::ptrdiff_t)(offset + length), buf);
@@ -329,6 +329,19 @@ public:
 	}
 private:
 	std::string data;
+};
+
+// The buffer of a stream that fails at one of the reads
+class FailingBuffer : public std::stringbuf {
+public:
+	FailingBuffer(const Bytes& data, unsigned _failedRead)
+		: std::stringbuf(std::string(data.begin(), data.end()), std::ios::in), reads(0), failedRead(_failedRead) {}
+protected:
+	std::streamsize xsgetn(char* buf, std::streamsize length) override {
+		return ++reads == failedRead ? 0 : std::stringbuf::xsgetn(buf, length);
+	}
+private:
+	unsigned reads, failedRead;
 };
 
 static bool Near(double a, double b) {
@@ -777,6 +790,17 @@ static void TestStreams() {
 			TestSource source(files[i].data, reads);
 			const int ret(info.parseFrom(source, Unstore, NULL));
 			CHECK(reads > 0 || ret == PARSE_INVALID_JPEG, files[i].name);
+		}
+	// or only at one of the reads: the rest is read, from a stream as from a source. A stream
+	// has one read more, of the 2 bytes that tell a JPEG.
+	for (size_t i=0; i<files.size(); ++i)
+		for (unsigned read=1; read<20 && files[i].name != "jpeg"; ++read) {
+			TestSource source(files[i].data, UINT32_MAX, read);
+			EXIFInfo reference;
+			const int ret(reference.parseFrom(source, Unstore, NULL));
+			FailingBuffer buffer(files[i].data, read+1);
+			std::istream stream(&buffer);
+			CHECK(info.parseFrom(stream, Unstore, NULL) == ret && Same(info, reference), files[i].name + " failed read " + std::to_string(read));
 		}
 }
 
