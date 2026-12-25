@@ -101,7 +101,13 @@ def run_demo(binary, sample_path, timeout=DEMO_TIMEOUT_SECONDS):
 	except subprocess.TimeoutExpired as exc:
 		# On POSIX, subprocess.run does not recover partial output after a timeout kill.
 		return TIMEOUT_MARKER, (exc.output or b'').decode('utf-8', errors='replace')
-	return proc.returncode, proc.stdout.decode('utf-8', errors='replace')
+	# On Windows the demo's stdout is in text mode and ends its lines in CRLF, while the
+	# baselines use LF everywhere; a '\r' of the file itself is printed escaped, never raw.
+	# The -3..-1 the demo returns are not cut to 8 bits there either.
+	exit_code = proc.returncode
+	if os.name == 'nt' and exit_code >= 0xffffff00:
+		exit_code &= 0xff
+	return exit_code, proc.stdout.decode('utf-8', errors='replace').replace('\r\n', '\n')
 
 
 def render_baseline(exit_code, output):
@@ -153,6 +159,11 @@ def main(argv):
 		help='regenerate baselines from the current binary output instead of checking them',
 	)
 	args = parser.parse_args(argv)
+
+	# diffs and the exiftool cross-check carry any Unicode text, which a Windows console or
+	# pipe in the locale's encoding can not represent
+	if hasattr(sys.stdout, 'reconfigure'):
+		sys.stdout.reconfigure(errors='backslashreplace')
 
 	binary = find_binary(args.binary)
 
