@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cfloat>
+#include <ios>
 #include <vector>
 #include <algorithm>
 #include <bitset>
@@ -353,6 +354,10 @@ public:
 			((uint32_t)buf[1]<<16) |
 			((uint32_t)buf[2]<<8)  |
 			buf[3];
+	}
+	static uint64_t parse64(const uint8_t* buf, bool intel) {
+		const uint64_t first(parse32(buf, intel)), second(parse32(buf + 4, intel));
+		return intel ? (second<<32) | first : (first<<32) | second;
 	}
 	static float parseFloat(const uint8_t* buf, bool intel) {
 		union {
@@ -1171,11 +1176,42 @@ int EXIFInfo::parseFrom(EXIFStream& input) {
 }
 
 
+//
+// File formats told apart by their first bytes
+//
+enum FileFormat {
+	FORMAT_UNKNOWN,
+	FORMAT_JPEG,
+	FORMAT_TIFF, // BigTIFF included
+};
+static FileFormat DetectFormat(const uint8_t* buf, unsigned len) {
+	if (len >= 2 && buf[0] == JM_START && buf[1] == JM_SOI)
+		return FORMAT_JPEG;
+	if (len >= 4 && buf[0] == buf[1] && (buf[0] == 'I' || buf[0] == 'M')) {
+		const uint16_t version(EntryParser::parse16(buf + 2, buf[0] == 'I'));
+		if (version == 42 || version == 43)
+			return FORMAT_TIFF;
+	}
+	return FORMAT_UNKNOWN;
+}
+
+// Read a range of a source, without allocating anything for one that is not inside it;
+// 'length' is 64bit because it comes from the file, and every caller limits it first
+static bool ReadSource(EXIFSource& source, uint64_t offset, uint64_t length, std::vector<uint8_t>& data) {
+	const uint64_t size(source.GetSize());
+	if (length > UINT32_MAX || offset > size || size - offset < length)
+		return false;
+	data.resize((size_t)length);
+	return length == 0 || source.Read(offset, data.data(), (unsigned)length);
+}
+
+
 int EXIFInfo::parseFrom(std::istream& stream) {
 	class EXIFStdStream : public EXIFStream {
 	public:
-		EXIFStdStream(std::istream& stream)
-			: stream(stream) {
+		// 'head' are the 2 bytes already read from the stream
+		EXIFStdStream(std::istream& stream, const uint8_t* head)
+			: stream(stream), head(head) {
 			// Would be nice to assert here that the stream was opened in binary mode, but
 			// apparently that's not possible: https://stackoverflow.com/a/224259/19254
 		}
@@ -1183,6 +1219,12 @@ int EXIFInfo::parseFrom(std::istream& stream) {
 			return !!stream;
 		}
 		const uint8_t* GetBuffer(unsigned desiredLength) override {
+			if (head != NULL) {
+				// the scan of a JPEG starts by reading these 2 bytes
+				const uint8_t* const buf(head);
+				head = NULL;
+				return desiredLength == 2 ? buf : NULL;
+			}
 			buffer.resize(desiredLength);
 			if (!stream.read(reinterpret_cast<char*>(buffer.data()), desiredLength))
 				return NULL;
@@ -1193,10 +1235,43 @@ int EXIFInfo::parseFrom(std::istream& stream) {
 		}
 	private:
 		std::istream& stream;
+		const uint8_t* head;
 		std::vector<uint8_t> buffer;
 	};
-	EXIFStdStream streamWrapper(stream);
-	return parseFrom(streamWrapper);
+	class EXIFStdSource : public EXIFSource {
+	public:
+		EXIFStdSource(std::istream& stream, std::streamoff start, std::streamoff end)
+			: stream(stream), start(start), size((uint64_t)(end - start)) {}
+		uint64_t GetSize() const override {
+			return size;
+		}
+		bool Read(uint64_t offset, uint8_t* data, unsigned length) override {
+			return stream.seekg((std::streamoff)(start + (std::streamoff)offset), std::ios::beg) &&
+				stream.read(reinterpret_cast<char*>(data), length);
+		}
+	private:
+		std::istream& stream;
+		const std::streamoff start; // position of the file in the stream
+		const uint64_t size;
+	};
+	clear();
+	// 2 bytes tell whether it is a JPEG, which is then read without seeking back, so that
+	// a stream that can not seek is good enough for it
+	uint8_t head[2];
+	if (!stream || !stream.read(reinterpret_cast<char*>(head), 2))
+		return PARSE_INVALID_JPEG;
+	if (DetectFormat(head, 2) == FORMAT_JPEG) {
+		EXIFStdStream streamWrapper(stream, head);
+		return parseFrom(streamWrapper);
+	}
+	const std::streamoff position(stream.tellg());
+	if (position < 2 || !stream.seekg(0, std::ios::end))
+		return PARSE_INVALID_JPEG;
+	const std::streamoff end(stream.tellg());
+	if (end < position)
+		return PARSE_INVALID_JPEG;
+	EXIFStdSource source(stream, position - 2, end);
+	return parseFrom(source);
 }
 
 
@@ -1223,12 +1298,46 @@ int EXIFInfo::parseFrom(const uint8_t* buf, unsigned len) {
 	private:
 		const uint8_t* it, * const end;
 	};
-	EXIFStreamBuffer stream(buf, len);
-	return parseFrom(stream);
+	class EXIFSourceBuffer : public EXIFSource {
+	public:
+		EXIFSourceBuffer(const uint8_t* buf, unsigned len)
+			: buf(buf), len(len) {}
+		uint64_t GetSize() const override {
+			return len;
+		}
+		bool Read(uint64_t offset, uint8_t* data, unsigned length) override {
+			if (offset > len || len - offset < length)
+				return false;
+			std::copy(buf + (size_t)offset, buf + (size_t)offset + length, data);
+			return true;
+		}
+	private:
+		const uint8_t* const buf;
+		const unsigned len;
+	};
+	if (buf == NULL || DetectFormat(buf, len) == FORMAT_JPEG) {
+		EXIFStreamBuffer stream(buf, len);
+		return parseFrom(stream);
+	}
+	EXIFSourceBuffer source(buf, len);
+	return parseFrom(source);
 }
 
 
 int EXIFInfo::parseFrom(EXIFSource& source) {
+	clear();
+	std::vector<uint8_t> head;
+	if (!ReadSource(source, 0, std::min(source.GetSize(), (uint64_t)4), head))
+		return PARSE_INVALID_JPEG;
+	switch (DetectFormat(head.data(), (unsigned)head.size())) {
+	case FORMAT_TIFF:
+		return parseFromTIFFFile(source);
+	case FORMAT_UNKNOWN:
+		return PARSE_INVALID_JPEG;
+	case FORMAT_JPEG:
+		break;
+	}
+
 	// Reads a source from its start to its end
 	class EXIFSourceStream : public EXIFStream {
 	public:
@@ -1423,6 +1532,214 @@ int EXIFInfo::parseTIFF(const uint8_t* buf, unsigned len, unsigned tiff_header_s
 		GeoLocation.parseCoords();
 	}
 
+	return PARSE_SUCCESS;
+}
+
+//
+// Collects the metadata of a TIFF file into an EXIF block, i.e. a TIFF structure small
+// enough to be held in memory, for parseTIFF(). In a file, the IFDs and the values they
+// point to can be anywhere among the image data, at offsets of 64 bits in a BigTIFF, whose
+// counts and entries are larger too; the block holds copies of them, in the byte order of
+// the file and always in the classic format. This is the only place where offsets of a file
+// are followed: each is range checked by ReadSource(), and the limits below bound the
+// memory and the time a crafted file can take.
+//
+// Only the first IFD and its Exif and GPS sub-IFDs are read: the next IFDs are the other
+// pages of the file, and the generic SubIFDs (tag 330) hold other versions of the image.
+//
+class TIFFCollector {
+public:
+	TIFFCollector(EXIFSource& _source)
+		: ImageWidth(0), ImageHeight(0), source(_source), alignIntel(false), bigTIFF(false), isReduced(false) {}
+
+	int Collect() {
+		std::vector<uint8_t> header;
+		if (!ReadSource(source, 0, 8, header))
+			return PARSE_CORRUPT_DATA;
+		alignIntel = header[0] == 'I';
+		bigTIFF = EntryParser::parse16(&header[2], alignIntel) == 43;
+		uint64_t first_ifd;
+		if (bigTIFF) {
+			// 2 bytes: size of the offsets, always 8; 2 bytes: 0; 8 bytes: first IFD
+			if (EntryParser::parse16(&header[4], alignIntel) != 8 || !ReadSource(source, 8, 8, header))
+				return PARSE_CORRUPT_DATA;
+			first_ifd = EntryParser::parse64(header.data(), alignIntel);
+		} else {
+			first_ifd = EntryParser::parse32(&header[4], alignIntel);
+		}
+		Block.assign(8, 0);
+		Block[0] = Block[1] = alignIntel ? 'I' : 'M';
+		Store(2, 42, 2);
+		const uint32_t ifd(CopyIFD(first_ifd, true));
+		if (ifd == 0)
+			return PARSE_CORRUPT_DATA;
+		Store(4, ifd, 4);
+		if (isReduced)
+			ImageWidth = ImageHeight = 0;
+		return PARSE_SUCCESS;
+	}
+
+	std::vector<uint8_t> Block; // the EXIF block, without the XMP
+	std::vector<uint8_t> XMP; // the XMP packet
+	uint32_t ImageWidth, ImageHeight; // size of the image; 0 if the first IFD only holds a thumbnail
+
+private:
+	enum : uint32_t {
+		MAX_ENTRIES = 4096, // of an IFD; real ones have a few dozens
+		MAX_VALUE_SIZE = 64*1024, // of a tag, in bytes; the tables locating the image data can be larger
+		MAX_MAKERNOTE_SIZE = 1024*1024,
+		MAX_BLOCK_SIZE = 16*1024*1024 // of all copied values, and of the XMP on its own
+	};
+
+	// Copy an IFD to the end of the block and return its offset there, 0 if it can not be read
+	uint32_t CopyIFD(uint64_t offset, bool isFirst) {
+		// an entry is the tag, the format, the count of values, and the values or, if they
+		// do not fit, their offset; the last two are 4 bytes each, 8 in a BigTIFF
+		const uint32_t countSize(bigTIFF ? 8 : 2), entrySize(bigTIFF ? 20 : 12), offsetSize(bigTIFF ? 8 : 4);
+		std::vector<uint8_t> entries;
+		if (offset < 8 || !ReadSource(source, offset, countSize, entries))
+			return 0;
+		const uint64_t num_entries(bigTIFF ? EntryParser::parse64(entries.data(), alignIntel) : EntryParser::parse16(entries.data(), alignIntel));
+		if (num_entries == 0 || num_entries > MAX_ENTRIES || !ReadSource(source, offset + countSize, num_entries * entrySize, entries))
+			return 0;
+		const size_t ifd(Append(2 + (size_t)num_entries * 12 + 4));
+		uint32_t num_copied(0);
+		// as in parseTIFF(), only the first entry of each tag counts; it matters more here,
+		// where each entry can take a read of the file
+		std::bitset<65536> seenTags;
+		for (uint32_t i=0; i<(uint32_t)num_entries; ++i) {
+			const uint8_t* const entry(&entries[i * entrySize]);
+			const uint16_t tag(EntryParser::parse16(entry, alignIntel));
+			if (seenTags.test(tag))
+				continue;
+			seenTags.set(tag);
+			uint16_t format(EntryParser::parse16(entry + 2, alignIntel));
+			uint64_t count(ParseOffset(entry + 4));
+			const uint32_t valueSize(FormatSize(format));
+			// the count is limited first, so that the size in bytes can not wrap
+			if (valueSize == 0 || count == 0 || count > MAX_BLOCK_SIZE)
+				continue;
+			const uint64_t size(count * valueSize);
+			const uint8_t* const inlined(entry + 4 + offsetSize);
+			const bool isInlined(size <= offsetSize);
+			std::vector<uint8_t> value;
+			switch (tag) {
+			case 0x00fe: // NewSubfileType: 1 for a reduced resolution version of another image
+				if (isFirst)
+					isReduced = (ParseInteger(inlined, format) & 1) != 0;
+				continue;
+			case 0x0100:
+				if (isFirst)
+					ImageWidth = ParseInteger(inlined, format);
+				continue;
+			case 0x0101:
+				if (isFirst)
+					ImageHeight = ParseInteger(inlined, format);
+				continue;
+			case 0x02bc:
+				// XMP: parsed on its own, after the block, for the precedence between the two
+				// to be the same as in a JPEG
+				if (XMP.empty() && !isInlined && size <= MAX_BLOCK_SIZE && !ReadSource(source, ParseOffset(inlined), size, XMP))
+					XMP.clear();
+				continue;
+			case 0x0102:
+				// BitsPerSample: one value per channel, of which the parser takes the first
+				if (format == 3 && count > 1) {
+					if (isInlined)
+						value.assign(inlined, inlined + 2);
+					else
+					if (!ReadSource(source, ParseOffset(inlined), 2, value))
+						continue;
+					count = 1;
+				}
+				break;
+			case 0x8769:
+			case 0x8825: {
+				// the Exif and GPS sub-IFDs; inside another sub-IFD the pointers mean nothing
+				const uint32_t sub_ifd(isFirst && count == 1 && valueSize >= 4 ?
+					CopyIFD(valueSize == 8 ? EntryParser::parse64(inlined, alignIntel) : EntryParser::parse32(inlined, alignIntel), false) : 0);
+				if (sub_ifd == 0)
+					continue;
+				value.resize(4);
+				Store(value, 0, sub_ifd, 4);
+				format = 4;
+				break; }
+			}
+			if (value.empty()) {
+				if (size > (tag == 0x927c ? MAX_MAKERNOTE_SIZE : MAX_VALUE_SIZE) || Block.size() + size > MAX_BLOCK_SIZE)
+					continue;
+				if (isInlined)
+					value.assign(inlined, inlined + size);
+				else
+				if (!ReadSource(source, ParseOffset(inlined), size, value))
+					continue;
+			}
+			const size_t copy(ifd + 2 + num_copied++ * 12);
+			Store(copy, tag, 2);
+			Store(copy + 2, format, 2);
+			Store(copy + 4, (uint32_t)count, 4);
+			size_t data(copy + 8);
+			if (value.size() > 4) {
+				data = Append(value.size());
+				Store(copy + 8, (uint32_t)data, 4);
+			}
+			std::copy(value.begin(), value.end(), Block.begin() + (std::ptrdiff_t)data);
+		}
+		Store(ifd, num_copied, 2);
+		return (uint32_t)ifd;
+	}
+
+	// Size in bytes of a value of the given format, 0 if there is no such format; those of
+	// 8 bytes a BigTIFF adds (16 to 18) only carry sub-IFD offsets here
+	static uint32_t FormatSize(uint16_t format) {
+		static const uint8_t sizes[] = {0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4, 0, 0, 8, 8, 8};
+		return format < sizeof(sizes) ? sizes[format] : 0;
+	}
+	uint64_t ParseOffset(const uint8_t* buf) const {
+		return bigTIFF ? EntryParser::parse64(buf, alignIntel) : EntryParser::parse32(buf, alignIntel);
+	}
+	// a SHORT or LONG stored in its entry; 0 for any other format
+	uint32_t ParseInteger(const uint8_t* buf, uint16_t format) const {
+		return format == 3 ? EntryParser::parse16(buf, alignIntel) : format == 4 ? EntryParser::parse32(buf, alignIntel) : 0;
+	}
+	// Add zeros at the end of the block, at an even offset as TIFF wants, and return it
+	size_t Append(size_t size) {
+		const size_t offset((Block.size() + 1) & ~(size_t)1);
+		Block.resize(offset + size, 0);
+		return offset;
+	}
+	void Store(std::vector<uint8_t>& buf, size_t offset, uint32_t value, unsigned size) const {
+		for (unsigned i=0; i<size; ++i)
+			buf[offset + (alignIntel ? i : size-1-i)] = (uint8_t)(value >> (8*i));
+	}
+	void Store(size_t offset, uint32_t value, unsigned size) {
+		Store(Block, offset, value, size);
+	}
+
+	EXIFSource& source;
+	bool alignIntel; // byte order of the file
+	bool bigTIFF;
+	bool isReduced; // the first IFD is a thumbnail, as in most raw formats based on TIFF
+};
+
+int EXIFInfo::parseFromTIFFFile(EXIFSource& source) {
+	TIFFCollector tiff(source);
+	if (const int ret = tiff.Collect())
+		return ret;
+	if (const int ret = parseTIFF(tiff.Block.data(), (unsigned)tiff.Block.size(), 0))
+		return ret;
+	Fields |= FIELD_EXIF;
+	// the size of the image itself, unless the EXIF one is there
+	if (ImageWidth == 0 && ImageHeight == 0 && tiff.ImageWidth != 0 && tiff.ImageHeight != 0) {
+		ImageWidth = tiff.ImageWidth;
+		ImageHeight = tiff.ImageHeight;
+		SetField(FIELD_ID_ImageWidth);
+		SetField(FIELD_ID_ImageHeight);
+	}
+#ifndef TINYEXIF_NO_XMP_SUPPORT
+	if (!tiff.XMP.empty() && parseFromXMPSegmentXML((const char*)tiff.XMP.data(), (unsigned)tiff.XMP.size()) == PARSE_SUCCESS)
+		Fields |= FIELD_XMP;
+#endif // TINYEXIF_NO_XMP_SUPPORT
 	return PARSE_SUCCESS;
 }
 

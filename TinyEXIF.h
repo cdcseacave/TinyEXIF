@@ -288,6 +288,8 @@ public:
 private:
 	// Parse the EXIF block whose TIFF header starts at the given position of the buffer.
 	int parseTIFF(const uint8_t* buf, unsigned len, unsigned tiff_header_start);
+	// Parse a TIFF or BigTIFF file.
+	int parseFromTIFFFile(EXIFSource& source);
 	// Parse tag as Image IFD; the sub-IFD offsets are 64bit as they are read from
 	// attacker controlled data and must be range checked before being used.
 	void parseIFDImage(EntryParser&, uint64_t&, uint64_t&);
