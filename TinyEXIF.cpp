@@ -1630,7 +1630,8 @@ public:
 		uint64_t first_ifd;
 		if (bigTIFF) {
 			// 2 bytes: size of the offsets, always 8; 2 bytes: 0; 8 bytes: first IFD
-			if (EntryParser::parse16(&header[4], alignIntel) != 8 || !ReadSource(source, 8, 8, header))
+			if (EntryParser::parse16(&header[4], alignIntel) != 8 || EntryParser::parse16(&header[6], alignIntel) != 0 ||
+				!ReadSource(source, 8, 8, header))
 				return PARSE_CORRUPT_DATA;
 			first_ifd = EntryParser::parse64(header.data(), alignIntel);
 		} else {
@@ -1668,7 +1669,7 @@ private:
 		// do not fit, their offset; the last two are 4 bytes each, 8 in a BigTIFF
 		const uint32_t countSize(bigTIFF ? 8 : 2), entrySize(bigTIFF ? 20 : 12), offsetSize(bigTIFF ? 8 : 4);
 		std::vector<uint8_t> entries;
-		if (offset < 8 || !ReadSource(source, offset, countSize, entries))
+		if (offset < (bigTIFF ? 16u : 8u) || !ReadSource(source, offset, countSize, entries))
 			return 0;
 		const uint64_t num_entries(bigTIFF ? EntryParser::parse64(entries.data(), alignIntel) : EntryParser::parse16(entries.data(), alignIntel));
 		if (num_entries == 0 || num_entries > MAX_ENTRIES || !ReadSource(source, offset + countSize, num_entries * entrySize, entries))
@@ -1693,18 +1694,19 @@ private:
 			const uint64_t size(count * valueSize);
 			const uint8_t* const inlined(entry + 4 + offsetSize);
 			const bool isInlined(size <= offsetSize);
+			const bool isSingle(count == 1 && isInlined);
 			std::vector<uint8_t> value;
 			switch (tag) {
 			case 0x00fe: // NewSubfileType: 1 for a reduced resolution version of another image
-				if (isFirst && isInlined)
+				if (isFirst && isSingle)
 					isReduced = (ParseInteger(inlined, format) & 1) != 0;
 				continue;
 			case 0x0100:
-				if (isFirst && isInlined)
+				if (isFirst && isSingle)
 					ImageWidth = ParseInteger(inlined, format);
 				continue;
 			case 0x0101:
-				if (isFirst && isInlined)
+				if (isFirst && isSingle)
 					ImageHeight = ParseInteger(inlined, format);
 				continue;
 			case 0x02bc:
@@ -1718,7 +1720,7 @@ private:
 				// the Exif and GPS sub-IFDs; inside another sub-IFD the pointers mean nothing.
 				// A pointer is a LONG or an IFD, or in a BigTIFF a LONG8 or an IFD8: these do
 				// not fit in a classic entry, whose 4 bytes must not be read as 8
-				const bool isPointer(count == 1 && isInlined && (format == 4 || format == 13 || format == 16 || format == 18));
+				const bool isPointer(isSingle && (format == 4 || format == 13 || format == 16 || format == 18));
 				const uint32_t sub_ifd(isFirst && isPointer ?
 					CopyIFD(valueSize == 8 ? EntryParser::parse64(inlined, alignIntel) : EntryParser::parse32(inlined, alignIntel), tag) : 0);
 				if (sub_ifd == 0)

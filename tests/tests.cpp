@@ -460,7 +460,7 @@ static void TestTIFFPointers() {
 		tags[0] = tiff.Integer(0x0100, 16, (1ull << 32) + 640);
 		CHECK(Parse(tiff.Finish(tiff.AddIFD(tags)), info, "over 32 bits") == PARSE_SUCCESS && info.ImageWidth == 0, "over 32 bits");
 	}
-	// two LONGs do not fit in a classic entry, which holds their offset, not the first of them
+	// a size is a single value: two LONGs, whose offset a classic entry holds, are none
 	for (int big=0; big<2; ++big) {
 		TIFFBuilder tiff(true, big != 0);
 		TIFFBuilder::Tags tags;
@@ -468,7 +468,26 @@ static void TestTIFFPointers() {
 		tags.push_back(tiff.Integers(0x0100, 4, {640, 1}));
 		tags.push_back(tiff.Integers(0x0101, 4, {480, 1}));
 		CHECK(Parse(tiff.Finish(tiff.AddIFD(tags)), info, "two sizes") == PARSE_SUCCESS, "two sizes");
-		CHECK(info.ImageWidth == (big ? 640u : 0u) && info.ImageHeight == (big ? 480u : 0u), "two sizes");
+		CHECK(info.ImageWidth == 0 && info.ImageHeight == 0, "two sizes");
+	}
+}
+
+// The fixed values of the header of a BigTIFF, and an IFD that would overlap it
+static void TestBigTIFFHeader() {
+	EXIFInfo info;
+	for (int intel=0; intel<2; ++intel) {
+		const Bytes valid(MakeTIFF(intel != 0, true));
+		for (size_t position=4; position<8; ++position) {
+			Bytes file(valid);
+			file[position] ^= 1;
+			CHECK(Parse(file, info, "BigTIFF header") == PARSE_CORRUPT_DATA, "BigTIFF header");
+		}
+		for (unsigned offset=0; offset<16; ++offset) {
+			Bytes file(valid);
+			const Bytes number(Number(offset, 8, intel != 0));
+			std::copy(number.begin(), number.end(), file.begin() + 8);
+			CHECK(Parse(file, info, "BigTIFF offset") == PARSE_CORRUPT_DATA && info.Fields == FIELD_NA, "BigTIFF offset " + std::to_string(offset));
+		}
 	}
 }
 
@@ -1052,6 +1071,7 @@ int main(int argc, const char** argv) {
 	TestFormats(files);
 	TestTIFF();
 	TestTIFFPointers();
+	TestBigTIFFHeader();
 	TestShortValues();
 	TestTIFFLimits();
 	TestBlocks();
