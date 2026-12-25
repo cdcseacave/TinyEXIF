@@ -251,9 +251,10 @@ public:
 // PARAM 'length': the length of the compressed data.
 // PARAM 'output': receives the decompressed data; empty on entry. It belongs to the library,
 //                 so no reference to it may be kept; it is ignored if the function fails.
-// PARAM 'maxLength': the most bytes to output, 16 MiB for EXIF and 1 MiB for XMP; a small
-//                    stream can expand to gigabytes, so stop and return false as soon as there
-//                    are more. A larger output is refused.
+// PARAM 'maxLength': the most bytes to output, at most 16 MiB for EXIF and 1 MiB for XMP, which
+//                    all the XMP boxes of a file share; a small stream can expand to gigabytes,
+//                    so stop and return false as soon as there are more. A larger output is
+//                    refused.
 // PARAM 'userData': the pointer given to parseFrom().
 // RETURN:  true if the whole stream was decompressed
 //
@@ -273,9 +274,9 @@ public:
 	// Parsing function for an entire image file: a JPEG, a TIFF or BigTIFF, of which only
 	// the first IFD with its Exif and GPS sub-IFDs is read, or a JPEG XL; its first bytes
 	// tell which. HEIF and AVIF files are not read: extract their items and give them to
-	// parseFromEXIFBox() and parseFromXMPSegmentXML(). An EXIFStream can only be a JPEG, and so can an std::istream that is not
-	// seekable. If the file is not a JPEG, the position an std::istream is left at is
-	// unspecified.
+	// parseFromEXIFBox() and parseFromXMPSegmentXML(). An EXIFStream can only be a JPEG,
+	// and so can an std::istream that is not seekable. If the file is not a JPEG, the
+	// position an std::istream is left at is unspecified.
 	//
 	// PARAM 'stream': Interface to fetch the image file, starting at its current position.
 	// PARAM 'source': Interface to read the image file at any position.

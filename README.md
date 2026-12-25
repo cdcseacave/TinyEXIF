@@ -159,8 +159,8 @@ static bool DecompressBrotli(const uint8_t* data, size_t length, std::vector<uin
 
 The function is called from inside `parseFrom()`, on the same thread, once for each compressed box
 that is tried. `data` is only valid during the call, and `output`, empty at first, belongs to the
-library. `maxLength` is 16 MiB for EXIF and 1 MiB for XMP; stop there, as a small box can expand to
-gigabytes. An exception it throws reaches the caller of `parseFrom()`, with nothing leaked and the
+library. `maxLength` is at most 16 MiB for EXIF and 1 MiB for XMP, which all the XMP boxes of a file
+share; stop there, as a small box can expand to gigabytes. An exception it throws reaches the caller of `parseFrom()`, with nothing leaked and the
 object only partly filled. If you parse files in parallel with one function, it must be thread-safe.
 
 Without it, compressed metadata is never dropped silently: `parseFrom()` returns

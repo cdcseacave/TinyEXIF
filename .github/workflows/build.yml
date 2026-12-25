@@ -142,3 +142,7 @@ jobs:
               done
             done
           done
+      - name: Run the tests without XMP support
+        run: |
+          g++ -std=c++11 -O2 -I. -DTINYEXIF_NO_XMP_SUPPORT tests/tests.cpp TinyEXIF.cpp -o /tmp/TinyEXIFtests
+          /tmp/TinyEXIFtests

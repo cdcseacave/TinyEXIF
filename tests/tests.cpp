@@ -368,6 +368,9 @@ static int Parse(const Bytes& data, EXIFInfo& info, const std::string& name, EXI
 }
 
 static void CheckCamera(const EXIFInfo& info, bool hasXMP, const std::string& name) {
+#ifdef TINYEXIF_NO_XMP_SUPPORT
+	hasXMP = false;
+#endif // TINYEXIF_NO_XMP_SUPPORT
 	CHECK(info.Fields == (uint32_t)(hasXMP ? FIELD_ALL : FIELD_EXIF), name);
 	CHECK(info.Make == "DJI" && info.Model == "TEST-1", name);
 	CHECK(info.Orientation == 6, name);
@@ -655,19 +658,24 @@ static void TestBlocks() {
 }
 
 static void TestCompressed() {
+#ifndef TINYEXIF_NO_XMP_SUPPORT
+	const bool withXMP(true);
+#else
+	const bool withXMP(false); // the xml boxes are not looked at
+#endif // TINYEXIF_NO_XMP_SUPPORT
 	const Bytes exif(EXIFBox(MakeTIFF(true, false, false))), xml(Text(g_XMP));
 	const Bytes both(MakeJXL({MakeBrob("Exif", exif), MakeBrob("xml ", xml)}));
 	const Bytes onlyXMP(MakeJXL({MakeBox("Exif", exif), MakeBrob("xml ", xml)}));
 	EXIFInfo info;
 	// no function: reported, never silently dropped
 	CHECK(Parse(both, info, "none", NULL) == PARSE_COMPRESSED_DATA && info.Fields == FIELD_NA, "none");
-	CHECK(info.HasField(FIELD_ID_CompressedEXIF) && info.HasField(FIELD_ID_CompressedXMP), "none");
+	CHECK(info.HasField(FIELD_ID_CompressedEXIF) && info.HasField(FIELD_ID_CompressedXMP) == withXMP, "none");
 	CHECK(Parse(onlyXMP, info, "XMP", NULL) == PARSE_SUCCESS && info.Fields == FIELD_EXIF, "XMP");
-	CHECK(!info.HasField(FIELD_ID_CompressedEXIF) && info.HasField(FIELD_ID_CompressedXMP), "XMP");
+	CHECK(!info.HasField(FIELD_ID_CompressedEXIF) && info.HasField(FIELD_ID_CompressedXMP) == withXMP, "XMP");
 	CHECK(std::string(FieldName(FIELD_ID_CompressedXMP)) == "CompressedXMP", "name");
 	// the user data gets to the function, called once per box
 	unsigned calls(0);
-	CHECK(info.parseFrom(both.data(), (unsigned)both.size(), Unstore, &calls) == PARSE_SUCCESS && calls == 2, "calls");
+	CHECK(info.parseFrom(both.data(), (unsigned)both.size(), Unstore, &calls) == PARSE_SUCCESS && calls == (withXMP ? 2u : 1u), "calls");
 	CheckCamera(info, true, "calls");
 	// but not for an empty box, which is corrupt with or without a function
 	const Bytes empty(MakeJXL({MakeBox("brob", Text("Exif")), MakeBox("brob", Text("xml "))}));
