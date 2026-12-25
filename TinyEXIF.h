@@ -1,6 +1,6 @@
 /*
   TinyEXIF.h -- A simple ISO C++ library to parse basic EXIF and XMP
-                information from a JPEG file.
+                information from JPEG, TIFF and JPEG XL files.
 
   Copyright (c) 2015-2025 Seacave
   cdc.seacave@gmail.com
@@ -10,13 +10,14 @@
 #ifndef __TINYEXIF_H__
 #define __TINYEXIF_H__
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #define TINYEXIF_MAJOR_VERSION 1
-#define TINYEXIF_MINOR_VERSION 2
-#define TINYEXIF_PATCH_VERSION 1
+#define TINYEXIF_MINOR_VERSION 3
+#define TINYEXIF_PATCH_VERSION 0
 
 // TINYEXIF_VERSION_STRING and TINYEXIF_VERSION are derived from the three
 // macros above -- change only MAJOR/MINOR/PATCH above, never these directly.
@@ -56,10 +57,12 @@ namespace TinyEXIF {
 
 enum ErrorCode {
 	PARSE_SUCCESS           = 0, // Parse EXIF and/or XMP was successful
-	PARSE_INVALID_JPEG      = 1, // No JPEG markers found in buffer, possibly invalid JPEG file
+	PARSE_INVALID_JPEG      = 1, // Not a file of a known format (JPEG, TIFF, JPEG XL), or an invalid JPEG file
 	PARSE_UNKNOWN_BYTEALIGN = 2, // Byte alignment specified in EXIF file was unknown (neither Motorola nor Intel)
-	PARSE_ABSENT_DATA       = 3, // No EXIF and/or XMP data found in JPEG file
+	PARSE_ABSENT_DATA       = 3, // No EXIF and/or XMP data found in the file
 	PARSE_CORRUPT_DATA      = 4, // EXIF and/or XMP header was found, but data was corrupted
+	PARSE_COMPRESSED_DATA   = 5, // The only EXIF and/or XMP data found is Brotli-compressed (JPEG XL), and no EXIFDecompressor was given
+	PARSE_BARE_CODESTREAM   = 6, // JPEG XL codestream without a container, which has no place for EXIF and XMP data
 };
 
 enum FieldCode {
@@ -182,6 +185,11 @@ enum FieldID {
 	// added in 1.2.0
 	FIELD_ID_MaxApertureValue,
 	FIELD_ID_MPImages,                  // set if the MPF index listed at least one image
+	// added in 1.3.0; these two do not name a field, but metadata that is in the file and
+	// was not parsed, because it is compressed and no EXIFDecompressor was given; the content
+	// of a compressed XMP box is not known, but in a JPEG XL it is XMP by definition
+	FIELD_ID_CompressedEXIF,
+	FIELD_ID_CompressedXMP,
 	FIELD_ID_COUNT                      // number of known fields; not a field itself
 };
 
@@ -211,7 +219,50 @@ public:
 };
 
 //
-// Class responsible for storing and parsing EXIF & XMP metadata from a JPEG stream
+// Interface class responsible for fetching data at any position of a file. EXIFStream
+// only moves forward, which is all a JPEG needs, as its metadata precedes the image;
+// other formats can store it anywhere, commonly after the image.
+//
+class TINYEXIF_LIB EXIFSource {
+public:
+	virtual ~EXIFSource() {}
+
+	// Return the size of the file in bytes.
+	virtual uint64_t GetSize() const = 0;
+
+	// Copy the 'length' bytes that start at 'offset' to 'data';
+	// return false if they can not all be read. It is only called for a range that lies
+	// inside the size reported by GetSize().
+	virtual bool Read(uint64_t offset, uint8_t* data, unsigned length) = 0;
+};
+
+//
+// Function decompressing the metadata JPEG XL files can store Brotli-compressed, given by
+// the caller so that this library does not depend on a Brotli decoder.
+//
+// It is called from inside parseFrom(), on the thread of its caller, once for each compressed
+// box that is tried. The library has no state of its own, so files can be parsed in parallel,
+// each with its own EXIFInfo; a function given to several must then be safe to call from them
+// all at once, 'userData' included.
+// An exception it throws is not caught: it leaves parseFrom() without leaking anything, and the
+// EXIFInfo with a part of the metadata; call clear() or parseFrom() before using it again.
+//
+// PARAM 'data': the compressed data, a complete Brotli stream; only valid during the call.
+// PARAM 'length': the length of the compressed data.
+// PARAM 'output': receives the decompressed data; empty on entry. It belongs to the library,
+//                 so no reference to it may be kept; it is ignored if the function fails.
+// PARAM 'maxLength': the most bytes to output, at most 16 MiB for EXIF and 1 MiB for XMP, which
+//                    all the XMP boxes of a file share; a small stream can expand to gigabytes,
+//                    so stop and return false as soon as there are more. A larger output is
+//                    refused.
+// PARAM 'userData': the pointer given to parseFrom().
+// RETURN:  true if the whole stream was decompressed
+//
+typedef bool (*EXIFDecompressor)(const uint8_t* data, size_t length, std::vector<uint8_t>& output, size_t maxLength, void* userData);
+
+//
+// Class responsible for storing and parsing EXIF & XMP metadata from JPEG, TIFF and
+// JPEG XL files
 //
 class TINYEXIF_LIB EXIFInfo {
 public:
@@ -220,26 +271,52 @@ public:
 	EXIFInfo(std::istream& stream); // NB: the stream must have been opened in binary mode
 	EXIFInfo(const uint8_t* data, unsigned length);
 
-	// Parsing function for an entire JPEG image stream.
+	// Parsing function for an entire image file: a JPEG, a TIFF or BigTIFF, of which only
+	// the first IFD with its Exif and GPS sub-IFDs is read, or a JPEG XL; its first bytes
+	// tell which. HEIF and AVIF files are not read: extract their items and give them to
+	// parseFromEXIFBox() and parseFromXMPSegmentXML(). An EXIFStream can only be a JPEG,
+	// and so can an std::istream that is not seekable. If the file is not a JPEG, the
+	// position an std::istream is left at is unspecified.
 	//
-	// PARAM 'stream': Interface to fetch JPEG image stream.
-	// PARAM 'data': A pointer to a JPEG image.
-	// PARAM 'length': The length of the JPEG image.
+	// PARAM 'stream': Interface to fetch the image file, starting at its current position.
+	// PARAM 'source': Interface to read the image file at any position.
+	// PARAM 'data': A pointer to an image file.
+	// PARAM 'length': The length of the image file.
+	// PARAM 'decompressor': Function decompressing the metadata of JPEG XL files; can be NULL.
+	// PARAM 'userData': Pointer passed to it.
 	// RETURN:  PARSE_SUCCESS (0) on success with 'result' filled out
 	//          error code otherwise, as defined by the PARSE_* macros
 	int parseFrom(EXIFStream& stream);
 	int parseFrom(std::istream& stream); // NB: the stream must have been opened in binary mode
 	int parseFrom(const uint8_t* data, unsigned length);
+	int parseFrom(EXIFSource& source);
+	int parseFrom(std::istream& stream, EXIFDecompressor decompressor, void* userData);
+	int parseFrom(const uint8_t* data, unsigned length, EXIFDecompressor decompressor, void* userData);
+	int parseFrom(EXIFSource& source, EXIFDecompressor decompressor, void* userData);
 
 	// Parsing function for an EXIF segment. This is used internally by parseFrom()
 	// but can be called for special cases where only the EXIF section is 
 	// available (i.e., a blob starting with the bytes "Exif\0\0").
 	int parseFromEXIFSegment(const uint8_t* buf, unsigned len);
 
+	// Parsing function for an EXIF block without the "Exif\0\0" bytes in front of it, i.e.
+	// a blob starting with the TIFF header ("II" or "MM"), as libraries that extract the
+	// metadata of an image often return it.
+	int parseFromTIFFBlock(const uint8_t* buf, unsigned len);
+
+	// Parsing function for the content of the "Exif" box or item of the ISO base media
+	// file formats (JPEG XL, HEIF, AVIF): the 4-byte big-endian offset of the TIFF header,
+	// counted from the byte after it, followed by the EXIF block.
+	int parseFromEXIFBox(const uint8_t* buf, unsigned len);
+
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 	// Parsing function for an XMP segment. This is used internally by parseFrom()
 	// but can be called for special cases where only the XMP section is 
 	// available (i.e., a blob starting with the bytes "http://ns.adobe.com/xap/1.0/\0").
+	// All the rdf:Description elements of the packet are read; a property found in several is
+	// taken from the first where its value is valid.
+	// A packet over 1 MiB, or with more than 65536 XML nodes or 512 attributes in an element,
+	// is not parsed (PARSE_ABSENT_DATA), as parsing it could take a very long time.
 	int parseFromXMPSegment(const uint8_t* buf, unsigned len);
 	int parseFromXMPSegmentXML(const char* szXML, unsigned len);
 #endif // TINYEXIF_NO_XMP_SUPPORT
@@ -257,6 +334,12 @@ public:
 	std::vector<FieldID> GetFields() const;
 
 private:
+	// Parse the EXIF block whose TIFF header starts at the given position of the buffer.
+	int parseTIFF(const uint8_t* buf, unsigned len, unsigned tiff_header_start);
+	// Parse a TIFF or BigTIFF file.
+	int parseFromTIFFFile(EXIFSource& source);
+	// Parse a JPEG XL container.
+	int parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor, void* userData);
 	// Parse tag as Image IFD; the sub-IFD offsets are 64bit as they are read from
 	// attacker controlled data and must be range checked before being used.
 	void parseIFDImage(EntryParser&, uint64_t&, uint64_t&);
@@ -296,7 +379,11 @@ public:
 	std::string Make;                   // Camera manufacturer's name
 	std::string Model;                  // Camera model
 	std::string SerialNumber;           // Serial number of the body of the camera
-	uint16_t Orientation;               // Image orientation, start of data corresponds to
+	uint16_t Orientation;               // Image orientation, always as stored in the metadata; whether the pixels still have to be
+									    // turned depends on what decodes them: a JPEG decoder usually leaves it to the caller, many
+									    // TIFF ones apply it themselves, and in a JPEG XL the orientation of the codestream rules:
+									    // its decoder applies that one and this tag must be ignored.
+									    // Start of data corresponds to
 									    // 0: unspecified in EXIF data
 									    // 1: upper left of image
 									    // 3: lower right of image

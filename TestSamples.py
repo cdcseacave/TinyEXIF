@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Corpus regression runner for TinyEXIF.
 
-Runs the TinyEXIFdemo binary against every .jpg sample under Samples/
+Runs the TinyEXIFdemo binary against every image sample under Samples/
 (recursively) and compares its exit code + output against a checked-in
 baseline (Samples/**/<name>.expected).
 
@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import sys
 
-SAMPLE_EXT = '.jpg'
+SAMPLE_EXTS = ('.jpg', '.tif', '.jxl')
 BASELINE_EXT = '.expected'
 
 # A legitimate sample parses in ~10ms on this machine; 30s gives a huge margin for a slow or
@@ -47,7 +47,7 @@ def find_binary(binary_arg):
 
 
 def find_samples(samples_dir):
-	"""Yield (jpg_path, baseline_path) for every sample under samples_dir, recursively.
+	"""Yield (sample_path, baseline_path) for every sample under samples_dir, recursively.
 
 	Paths are built from `root` (not the top-level samples_dir), so samples in
 	subdirectories resolve correctly.
@@ -56,7 +56,7 @@ def find_samples(samples_dir):
 		dirs.sort()  # deterministic traversal order once there is more than one subdirectory
 		for f in sorted(filenames):
 			base, extension = os.path.splitext(f)
-			if extension.lower() != SAMPLE_EXT:
+			if extension.lower() not in SAMPLE_EXTS:
 				continue
 			fullpath = os.path.join(root, f)
 			baseline_path = os.path.join(root, base + BASELINE_EXT)
@@ -101,7 +101,13 @@ def run_demo(binary, sample_path, timeout=DEMO_TIMEOUT_SECONDS):
 	except subprocess.TimeoutExpired as exc:
 		# On POSIX, subprocess.run does not recover partial output after a timeout kill.
 		return TIMEOUT_MARKER, (exc.output or b'').decode('utf-8', errors='replace')
-	return proc.returncode, proc.stdout.decode('utf-8', errors='replace')
+	# On Windows the demo's stdout is in text mode and ends its lines in CRLF, while the
+	# baselines use LF everywhere; a '\r' of the file itself is printed escaped, never raw.
+	# The -3..-1 the demo returns are not cut to 8 bits there either.
+	exit_code = proc.returncode
+	if os.name == 'nt' and exit_code >= 0xffffff00:
+		exit_code &= 0xff
+	return exit_code, proc.stdout.decode('utf-8', errors='replace').replace('\r\n', '\n')
 
 
 def render_baseline(exit_code, output):
@@ -114,9 +120,11 @@ def is_crash_exit(exit_code):
 	subprocess reports a POSIX signal death as a negative code; shells and CI runners
 	surface the same event as 128+signum, so both forms are treated as a crash. The
 	128+signum form stops at MAX_SIGNAL: above it are ordinary exit codes, such as
-	the 253..255 the demo returns for its own -3..-1 parse errors.
+	the 253..255 the demo returns for its own -3..-1 parse errors. On Windows a crash
+	is an NTSTATUS error, such as 0xc0000005 for an access violation.
 	"""
-	return isinstance(exit_code, int) and (exit_code < 0 or 128 < exit_code <= 128 + MAX_SIGNAL)
+	return isinstance(exit_code, int) and (exit_code < 0 or 128 < exit_code <= 128 + MAX_SIGNAL or
+		0x80000000 <= exit_code < 0xffffff00)
 
 
 def print_exiftool_cross_check(exiftool, sample_path):
@@ -154,6 +162,11 @@ def main(argv):
 	)
 	args = parser.parse_args(argv)
 
+	# diffs and the exiftool cross-check carry any Unicode text, which a Windows console or
+	# pipe in the locale's encoding can not represent
+	if hasattr(sys.stdout, 'reconfigure'):
+		sys.stdout.reconfigure(errors='backslashreplace')
+
 	binary = find_binary(args.binary)
 
 	if not os.path.isdir(args.samples):
@@ -161,7 +174,7 @@ def main(argv):
 
 	samples = list(find_samples(args.samples))
 	if not samples:
-		sys.exit("error: no {} samples found under {}".format(SAMPLE_EXT, args.samples))
+		sys.exit("error: no {} samples found under {}".format('/'.join(SAMPLE_EXTS), args.samples))
 
 	exiftool = shutil.which('exiftool')
 
@@ -232,7 +245,7 @@ def main(argv):
 	for baseline_path in find_orphan_baselines(args.samples, samples):
 		# The corpus shrank: a checked-in baseline has lost its sample. Counted as a
 		# mismatch so the gate fails instead of quietly testing fewer files.
-		print("ORPHAN BASELINE: {} (no matching {} sample)".format(baseline_path, SAMPLE_EXT))
+		print("ORPHAN BASELINE: {} (no matching {} sample)".format(baseline_path, '/'.join(SAMPLE_EXTS)))
 		mismatches += 1
 
 	print("{} samples, {} mismatches".format(len(samples), mismatches))

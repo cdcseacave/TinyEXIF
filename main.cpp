@@ -12,9 +12,9 @@
 
 // Compile-time check that TINYEXIF_VERSION works as documented in TinyEXIF.h:
 // fail the build with a clear message rather than a confusing downstream
-// error if this demo is ever paired with a pre-1.1.0 header.
-#if TINYEXIF_VERSION < 10100
-#error "This demo requires TinyEXIF.h 1.1.0 or later"
+// error if this demo is ever paired with a pre-1.3.0 header.
+#if TINYEXIF_VERSION < 10300
+#error "This demo requires TinyEXIF.h 1.3.0 or later"
 #endif
 static_assert(sizeof(TINYEXIF_VERSION_STRING) > 1, "TINYEXIF_VERSION_STRING must be a non-empty string literal");
 
@@ -58,8 +58,18 @@ int main(int argc, const char** argv)
 	}
 
 	// parse image EXIF and XMP metadata
-	TinyEXIF::EXIFInfo imageEXIF(stream);
-	if (!imageEXIF.Fields) {
+	TinyEXIF::EXIFInfo imageEXIF;
+	switch (imageEXIF.parseFrom(stream)) {
+	case TinyEXIF::PARSE_SUCCESS:
+		break;
+	case TinyEXIF::PARSE_COMPRESSED_DATA:
+		// reading it takes a Brotli decoder, which the demo does not have; see the README
+		std::cout << "error: the EXIF and XMP metadata is compressed\n";
+		return -3;
+	case TinyEXIF::PARSE_BARE_CODESTREAM:
+		std::cout << "error: a JPEG XL codestream has no EXIF or XMP metadata\n";
+		return -3;
+	default:
 		std::cout << "error: no EXIF or XMP metadata\n";
 		return -3;
 	}

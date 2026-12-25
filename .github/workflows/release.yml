@@ -70,13 +70,16 @@ jobs:
           configurePreset: "vcpkg"
           configurePresetAdditionalArgs: "[
             '-DBUILD_SHARED_LIBS=OFF',
-            '-DBUILD_DEMO=ON'
+            '-DBUILD_DEMO=ON',
+            '-DBUILD_TESTS=ON'
           ]"
           buildPreset: "vcpkg"
           buildPresetAdditionalArgs: "[ '--config Release' ]"
 
-      - name: Run the corpus regression runner for this tag
-        run: python3 TestSamples.py --binary builds/vcpkg/Release/TinyEXIFdemo
+      - name: Run the tests and the corpus regression runner for this tag
+        run: |
+          builds/vcpkg/Release/TinyEXIFtests
+          python3 TestSamples.py --binary builds/vcpkg/Release/TinyEXIFdemo
 
   release:
     name: "Create GitHub Release"

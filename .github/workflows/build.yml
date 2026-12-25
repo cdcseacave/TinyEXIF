@@ -37,10 +37,19 @@ jobs:
           configurePreset: "vcpkg"
           configurePresetAdditionalArgs: "[
             '-DBUILD_SHARED_LIBS=${{ matrix.shared_lib }}',
-            '-DBUILD_DEMO=ON'
+            '-DBUILD_DEMO=ON',
+            '-DBUILD_TESTS=ON'
           ]"
           buildPreset: "vcpkg"
           buildPresetAdditionalArgs: "[ '--config Release' ]"
+      - name: Run the tests and the corpus regression runner
+        shell: bash
+        run: |
+          suffix=
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          builds/vcpkg/Release/TinyEXIFtests$suffix
+          builds/vcpkg/Release/TinyEXIFtests$suffix --pipe Samples/*.jpg Samples/fuzz/*.jpg
+          python3 TestSamples.py --binary builds/vcpkg/Release/TinyEXIFdemo$suffix
 
   sanitize:
     name: "ASan+UBSan (ubuntu-latest)"
@@ -66,10 +75,15 @@ jobs:
             -DCMAKE_BUILD_TYPE=Debug \
             -DBUILD_SHARED_LIBS=OFF \
             -DBUILD_DEMO=ON \
+            -DBUILD_TESTS=ON \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -g -O1" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined,float-cast-overflow"
       - name: Build
         run: cmake --build build-sanitize -j2
+      - name: Check that make_samples.py reproduces the committed samples
+        run: |
+          python3 Samples/fuzz/make_samples.py
+          test -z "$(git status --porcelain -- Samples)" || { git status -- Samples; exit 1; }
       - name: Run the corpus regression runner under ASan+UBSan
         # This runs the demo across every file under Samples/ (including Samples/fuzz/'s
         # crafted regression inputs) and compares output against the checked-in baselines,
@@ -77,6 +91,11 @@ jobs:
         # that trips ASan/UBSan gets killed with exit 1 before printing its normal output,
         # which is itself a baseline mismatch.
         run: python3 TestSamples.py --binary build-sanitize/TinyEXIFdemo
+      - name: Run the tests and random corruptions of their files under ASan+UBSan
+        run: |
+          build-sanitize/TinyEXIFtests
+          build-sanitize/TinyEXIFtests --pipe Samples/*.jpg Samples/fuzz/*.jpg
+          build-sanitize/TinyEXIFtests --mutate 200000 Samples/fuzz/*.tif Samples/fuzz/*.jxl
 
   big-endian:
     # parse16()/parse32() decode by the byte order the TIFF header declares, so the
@@ -98,7 +117,9 @@ jobs:
             apk add --no-cache g++ tinyxml2-dev python3
             test "$(python3 -c "import sys; print(sys.byteorder)")" = big
             g++ -std=c++11 -O2 main.cpp TinyEXIF.cpp -ltinyxml2 -o /tmp/TinyEXIFdemo
-            python3 TestSamples.py --binary /tmp/TinyEXIFdemo'
+            python3 TestSamples.py --binary /tmp/TinyEXIFdemo
+            g++ -std=c++11 -O2 -I. tests/tests.cpp TinyEXIF.cpp -ltinyxml2 -o /tmp/TinyEXIFtests
+            /tmp/TinyEXIFtests'
 
   warnings:
     # gcc's -Wmaybe-uninitialized analysis changes between releases and only runs
@@ -118,8 +139,12 @@ jobs:
           for xmp in "" -DTINYEXIF_NO_XMP_SUPPORT; do
             for opt in -O0 -O1 -O2 -O3 -Os; do
               echo "g++ $opt $xmp"
-              for src in TinyEXIF.cpp main.cpp; do
-                g++ -std=c++11 $opt -Wall -Wextra -Werror $xmp -c $src -o /dev/null
+              for src in TinyEXIF.cpp main.cpp tests/tests.cpp; do
+                g++ -std=c++11 -I. $opt -Wall -Wextra -Werror $xmp -c $src -o /dev/null
               done
             done
           done
+      - name: Run the tests without XMP support
+        run: |
+          g++ -std=c++11 -O2 -I. -DTINYEXIF_NO_XMP_SUPPORT tests/tests.cpp TinyEXIF.cpp -o /tmp/TinyEXIFtests
+          /tmp/TinyEXIFtests

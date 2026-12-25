@@ -1,6 +1,6 @@
 /*
   TinyEXIF.cpp -- A simple ISO C++ library to parse basic EXIF and XMP
-                  information from a JPEG file.
+                  information from JPEG, TIFF and JPEG XL files.
 
   Copyright (c) 2015-2025 Seacave
   cdc.seacave@gmail.com
@@ -11,10 +11,12 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cfloat>
+#include <ios>
 #include <vector>
 #include <algorithm>
 #include <bitset>
@@ -56,15 +58,45 @@ namespace Tools {
 		return NULL;
 	}
 
-	// split an input string with a delimiter and fill a string vector
-	static void strSplit(const std::string& str, char delim, std::vector<std::string>& values) {
-		values.clear();
-		std::string::size_type start(0), end(0);
-		while (end != std::string::npos) {
-			end = str.find(delim, start);
-			values.emplace_back(str.substr(start, end-start));
-			start = end + 1;
+	// Check that the XML has a reasonable number of nodes, and of attributes in each element,
+	// before tinyxml2 parses it: it compares every attribute with all the previous ones of the
+	// element, so 1 MB of them in a single one takes half a minute, and every node takes over
+	// 100 bytes, even one written with 3. Real packets have a few hundred nodes, and at most a
+	// few hundred attributes in an element. This is a single pass that follows the syntax as
+	// tinyxml2 does. It does not validate it: where tinyxml2 would stop with an error, what is
+	// counted from there on does not matter.
+	static bool isBoundedXML(const char* it, const char* end) {
+		const unsigned MAX_NODES = 65536, MAX_ATTRIBUTES = 512;
+		static const char* const sections[][2] = {{"?", "?>"}, {"!--", "-->"}, {"![CDATA[", "]]>"}, {"!", ">"}};
+		unsigned num_nodes(0);
+		while ((it=std::find(it, end, '<')) != end) {
+			if (++num_nodes > MAX_NODES)
+				return false;
+			++it;
+			// a declaration, comment, CDATA or DTD goes on to its own terminator
+			bool isElement(true);
+			for (const char* const (&section)[2]: sections) {
+				const size_t length(strlen(section[0]));
+				if ((size_t)(end - it) < length || !std::equal(section[0], section[0] + length, it))
+					continue;
+				it = std::search(it + length, end, section[1], section[1] + strlen(section[1]));
+				isElement = false;
+				break;
+			}
+			if (!isElement)
+				continue;
+			// in the tag of an element, only the value of an attribute can be quoted
+			unsigned num_attributes(0);
+			for (; it != end && *it != '>'; ++it) {
+				if (*it != '"' && *it != '\'')
+					continue;
+				if (++num_attributes > MAX_ATTRIBUTES)
+					return false;
+				if ((it=std::find(it + 1, end, *it)) == end)
+					return true;
+			}
 		}
+		return true;
 	}
 
 	// true if a number was parsed out of 'str' and only whitespace follows it, given the
@@ -170,6 +202,10 @@ enum JPEG_MARKERS {
 };
 
 
+// Size of the largest XMP packet parsed, in bytes; that of a camera is a few KB, and a JPEG
+// segment holds 64 KB. The memory taken by its XML tree is many times its size.
+static const uint32_t MAX_XMP_SIZE = 1024*1024;
+
 // Store 'value' in 'field' only if it is finite. Every floating point field must hold
 // a finite value or none: inf and NaN from a crafted file would otherwise read back as
 // present, since they differ from the DBL_MAX "absent" sentinel, and NaN slips through
@@ -249,12 +285,19 @@ public:
 	// is fully attacker controlled and would wrap when added to the header start
 	uint64_t GetSubIFD() const { return (uint64_t)tiff_header_start + GetData(); }
 
+	// absolute offset of the values, of 'size' bytes each: in the entry itself if all of them
+	// fit in its 4 bytes, and where it points to if not
+	uint64_t GetValuesOffset(uint32_t size) const { return (uint64_t)length*size <= 4 ? (uint64_t)offs + 8 : GetSubIFD(); }
+
 	bool IsShort() const { return format == 3; }
 	bool IsLong() const { return format == 4; }
 	bool IsRational() const { return format == 5 || format == 10; }
 	bool IsSRational() const { return format == 10; }
 	bool IsFloat() const { return format == 11; }
 	bool IsUndefined() const { return format == 7; }
+	// tag 700 holds the XMP as BYTE, according to the XMP specification, or as UNDEFINED
+	static bool IsXMPFormat(uint16_t format) { return format == 1 || format == 7; }
+	bool IsXMP() const { return IsXMPFormat(format); }
 
 	std::string FetchString() const {
 		return parseString(buf, length, GetData(), tiff_header_start, len, alignIntel);
@@ -268,19 +311,16 @@ public:
 	bool Fetch(uint8_t& val) const {
 		if ((format != 1 && format != 2 && format != 6) || length == 0)
 			return false;
-		val = parse8(buf + offs + 8);
-		return true;
-	}
-	bool Fetch(uint16_t& val) const {
-		if (!IsShort() || length == 0)
+		const uint64_t offset = GetValuesOffset(1);
+		if (!InBounds(offset, 1))
 			return false;
-		val = parse16(buf + offs + 8, alignIntel);
+		val = parse8(buf + (size_t)offset);
 		return true;
 	}
-	bool Fetch(uint16_t& val, uint32_t idx) const {
+	bool Fetch(uint16_t& val, uint32_t idx = 0) const {
 		if (!IsShort() || length <= idx)
 			return false;
-		const uint64_t offset = GetSubIFD() + (uint64_t)idx*2;
+		const uint64_t offset = GetValuesOffset(2) + (uint64_t)idx*2;
 		if (!InBounds(offset, 2))
 			return false;
 		val = parse16(buf + (size_t)offset, alignIntel);
@@ -289,14 +329,20 @@ public:
 	bool Fetch(uint32_t& val) const {
 		if (!IsLong() || length == 0)
 			return false;
-		val = parse32(buf + offs + 8, alignIntel);
+		const uint64_t offset = GetValuesOffset(4);
+		if (!InBounds(offset, 4))
+			return false;
+		val = parse32(buf + (size_t)offset, alignIntel);
 		return true;
 	}
 	bool Fetch(float& val) const {
 		if (!IsFloat() || length == 0)
 			return false;
+		const uint64_t offset = GetValuesOffset(4);
+		if (!InBounds(offset, 4))
+			return false;
 		// a FLOAT is raw IEEE 754 bits, so the file can encode inf or NaN directly
-		const float value(parseFloat(buf + offs + 8, alignIntel));
+		const float value(parseFloat(buf + (size_t)offset, alignIntel));
 		if (!std::isfinite(value))
 			return false;
 		val = value;
@@ -353,6 +399,10 @@ public:
 			((uint32_t)buf[1]<<16) |
 			((uint32_t)buf[2]<<8)  |
 			buf[3];
+	}
+	static uint64_t parse64(const uint8_t* buf, bool intel) {
+		const uint64_t first(parse32(buf, intel)), second(parse32(buf + 4, intel));
+		return intel ? (second<<32) | first : (first<<32) | second;
 	}
 	static float parseFloat(const uint8_t* buf, bool intel) {
 		union {
@@ -519,6 +569,8 @@ static const char* const g_FieldNames[] = {
 	"MicroVideo.MotionPhotoMime",
 	"MaxApertureValue",
 	"MPImages",
+	"CompressedEXIF",
+	"CompressedXMP",
 };
 static_assert(sizeof(g_FieldNames)/sizeof(g_FieldNames[0]) == (size_t)FIELD_ID_COUNT,
 	"g_FieldNames must have exactly one entry per FieldID");
@@ -569,7 +621,7 @@ bool EXIFInfo::SetFieldIf(FieldID id, bool fetched) {
 void EXIFInfo::parseIFDImage(EntryParser& parser, uint64_t& exif_sub_ifd_offset, uint64_t& gps_sub_ifd_offset) {
 	switch (parser.GetTag()) {
 	case 0x0102:
-		// Bits per sample
+		// Bits per sample: one value per channel, of which the first is taken
 		SetFieldIf(FIELD_ID_BitsPerSample, parser.Fetch(BitsPerSample));
 		break;
 
@@ -657,8 +709,9 @@ void EXIFInfo::parseIFDExif(EntryParser& parser) {
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 		// XMP Metadata (Adobe technote 9-14-02): IFD0 and the EXIF SubIFD are each read once
 		// per EXIF segment and repeated tags are skipped, so this runs at most twice per
-		// segment, and not at all once XMP was parsed from an earlier segment
-		if (parser.IsUndefined() && !(Fields & FIELD_XMP)) {
+		// segment, and not at all once XMP was parsed from an earlier segment; the limit is
+		// that of a JPEG segment, for the blocks from other files, which can be larger
+		if (parser.IsXMP() && parser.GetLength() <= UINT16_MAX && !(Fields & FIELD_XMP)) {
 			const std::string strXML(parser.FetchString());
 			if (parseFromXMPSegmentXML(strXML.c_str(), (unsigned)strXML.length()) == PARSE_SUCCESS)
 				Fields |= FIELD_XMP;
@@ -765,7 +818,7 @@ void EXIFInfo::parseIFDExif(EntryParser& parser) {
 			// fits the buffer before sizing the vector to match it, rather than
 			// resizing first and relying on the per-element Fetch() bounds check
 			const uint64_t dataSize = (uint64_t)parser.GetLength()*2;
-			if (dataSize <= UINT32_MAX && parser.InBounds(parser.GetSubIFD(), (uint32_t)dataSize)) {
+			if (dataSize <= UINT32_MAX && parser.InBounds(parser.GetValuesOffset(2), (uint32_t)dataSize)) {
 				SubjectArea.resize(parser.GetLength());
 				for (uint32_t i=0; i<parser.GetLength(); ++i)
 					SetFieldIf(FIELD_ID_SubjectArea, parser.Fetch(SubjectArea[i], i));
@@ -1171,11 +1224,52 @@ int EXIFInfo::parseFrom(EXIFStream& input) {
 }
 
 
+//
+// File formats told apart by their first bytes
+//
+enum FileFormat {
+	FORMAT_UNKNOWN,
+	FORMAT_JPEG,
+	FORMAT_TIFF, // BigTIFF included
+	FORMAT_JXL, // JPEG XL container
+	FORMAT_JXL_CODESTREAM, // JPEG XL image data alone
+};
+static const uint8_t JXL_SIGNATURE[12] = {0, 0, 0, 12, 'J', 'X', 'L', ' ', 0x0d, 0x0a, 0x87, 0x0a};
+static FileFormat DetectFormat(const uint8_t* buf, unsigned len) {
+	if (len >= 2 && buf[0] == JM_START && buf[1] == JM_SOI)
+		return FORMAT_JPEG;
+	if (len >= 4 && buf[0] == buf[1] && (buf[0] == 'I' || buf[0] == 'M')) {
+		const uint16_t version(EntryParser::parse16(buf + 2, buf[0] == 'I'));
+		if (version == 42 || version == 43)
+			return FORMAT_TIFF;
+	}
+	if (len >= 2 && buf[0] == 0xFF && buf[1] == 0x0A)
+		return FORMAT_JXL_CODESTREAM;
+	if (len >= sizeof(JXL_SIGNATURE) && std::equal(JXL_SIGNATURE, JXL_SIGNATURE+sizeof(JXL_SIGNATURE), buf))
+		return FORMAT_JXL;
+	return FORMAT_UNKNOWN;
+}
+
+// Read a range of a source, without allocating anything for one that is not inside it;
+// 'length' is 64bit because it comes from the file, and every caller limits it first
+static bool ReadSource(EXIFSource& source, uint64_t offset, uint64_t length, std::vector<uint8_t>& data) {
+	const uint64_t size(source.GetSize());
+	if (length > UINT32_MAX || offset > size || size - offset < length)
+		return false;
+	data.resize((size_t)length);
+	return length == 0 || source.Read(offset, data.data(), (unsigned)length);
+}
+
+
 int EXIFInfo::parseFrom(std::istream& stream) {
+	return parseFrom(stream, NULL, NULL);
+}
+int EXIFInfo::parseFrom(std::istream& stream, EXIFDecompressor decompressor, void* userData) {
 	class EXIFStdStream : public EXIFStream {
 	public:
-		EXIFStdStream(std::istream& stream)
-			: stream(stream) {
+		// 'head' are the 2 bytes already read from the stream
+		EXIFStdStream(std::istream& stream, const uint8_t* head)
+			: stream(stream), head(head) {
 			// Would be nice to assert here that the stream was opened in binary mode, but
 			// apparently that's not possible: https://stackoverflow.com/a/224259/19254
 		}
@@ -1183,24 +1277,71 @@ int EXIFInfo::parseFrom(std::istream& stream) {
 			return !!stream;
 		}
 		const uint8_t* GetBuffer(unsigned desiredLength) override {
+			if (head != NULL) {
+				// the scan of a JPEG starts by reading these 2 bytes
+				const uint8_t* const buf(head);
+				head = NULL;
+				return desiredLength == 2 ? buf : NULL;
+			}
 			buffer.resize(desiredLength);
 			if (!stream.read(reinterpret_cast<char*>(buffer.data()), desiredLength))
 				return NULL;
 			return buffer.data();
 		}
 		bool SkipBuffer(unsigned desiredLength) override {
-			return (bool)stream.seekg(desiredLength, std::ios::cur);
+			// read, not seek: a pipe can not, and trying loses what is buffered of it with the
+			// MSVC runtime; a segment is at most 64 KB
+			return stream.ignore(desiredLength).gcount() == (std::streamsize)desiredLength;
 		}
 	private:
 		std::istream& stream;
+		const uint8_t* head;
 		std::vector<uint8_t> buffer;
 	};
-	EXIFStdStream streamWrapper(stream);
-	return parseFrom(streamWrapper);
+	class EXIFStdSource : public EXIFSource {
+	public:
+		EXIFStdSource(std::istream& stream, std::streamoff start, std::streamoff end)
+			: stream(stream), start(start), size((uint64_t)(end - start)) {}
+		uint64_t GetSize() const override {
+			return size;
+		}
+		bool Read(uint64_t offset, uint8_t* data, unsigned length) override {
+			if (stream.bad())
+				return false;
+			stream.clear(); // a read that failed must not fail all the next ones
+			return stream.seekg((std::streamoff)(start + (std::streamoff)offset), std::ios::beg) &&
+				stream.read(reinterpret_cast<char*>(data), length);
+		}
+	private:
+		std::istream& stream;
+		const std::streamoff start; // position of the file in the stream
+		const uint64_t size;
+	};
+	clear();
+	// 2 bytes tell whether it is a JPEG, which is then read without seeking back, so that
+	// a stream that can not seek is good enough for it
+	uint8_t head[2];
+	if (!stream || !stream.read(reinterpret_cast<char*>(head), 2))
+		return PARSE_INVALID_JPEG;
+	if (DetectFormat(head, 2) == FORMAT_JPEG) {
+		EXIFStdStream streamWrapper(stream, head);
+		return parseFrom(streamWrapper);
+	}
+	const std::streamoff position(stream.tellg());
+	if (position < 2 || !stream.seekg(0, std::ios::end))
+		return PARSE_INVALID_JPEG;
+	const std::streamoff end(stream.tellg());
+	if (end < position)
+		return PARSE_INVALID_JPEG;
+	EXIFStdSource source(stream, position - 2, end);
+	return parseFrom(source, decompressor, userData);
 }
 
 
 int EXIFInfo::parseFrom(const uint8_t* buf, unsigned len) {
+	return parseFrom(buf, len, NULL, NULL);
+}
+int EXIFInfo::parseFrom(const uint8_t* buf, unsigned len, EXIFDecompressor decompressor, void* userData) {
 	class EXIFStreamBuffer : public EXIFStream {
 	public:
 		explicit EXIFStreamBuffer(const uint8_t* buf, unsigned len)
@@ -1223,7 +1364,88 @@ int EXIFInfo::parseFrom(const uint8_t* buf, unsigned len) {
 	private:
 		const uint8_t* it, * const end;
 	};
-	EXIFStreamBuffer stream(buf, len);
+	class EXIFSourceBuffer : public EXIFSource {
+	public:
+		EXIFSourceBuffer(const uint8_t* buf, unsigned len)
+			: buf(buf), len(len) {}
+		uint64_t GetSize() const override {
+			return len;
+		}
+		bool Read(uint64_t offset, uint8_t* data, unsigned length) override {
+			if (offset > len || len - offset < length)
+				return false;
+			std::copy(buf + (size_t)offset, buf + (size_t)offset + length, data);
+			return true;
+		}
+	private:
+		const uint8_t* const buf;
+		const unsigned len;
+	};
+	if (buf == NULL) {
+		clear();
+		return PARSE_INVALID_JPEG;
+	}
+	if (DetectFormat(buf, len) == FORMAT_JPEG) {
+		EXIFStreamBuffer stream(buf, len);
+		return parseFrom(stream);
+	}
+	EXIFSourceBuffer source(buf, len);
+	return parseFrom(source, decompressor, userData);
+}
+
+
+int EXIFInfo::parseFrom(EXIFSource& source) {
+	return parseFrom(source, NULL, NULL);
+}
+int EXIFInfo::parseFrom(EXIFSource& source, EXIFDecompressor decompressor, void* userData) {
+	clear();
+	std::vector<uint8_t> head;
+	if (!ReadSource(source, 0, std::min(source.GetSize(), (uint64_t)sizeof(JXL_SIGNATURE)), head))
+		return PARSE_INVALID_JPEG;
+	switch (DetectFormat(head.data(), (unsigned)head.size())) {
+	case FORMAT_TIFF:
+		return parseFromTIFFFile(source);
+	case FORMAT_JXL:
+		return parseFromJXLFile(source, decompressor, userData);
+	case FORMAT_JXL_CODESTREAM:
+		return PARSE_BARE_CODESTREAM;
+	case FORMAT_UNKNOWN:
+		return PARSE_INVALID_JPEG;
+	case FORMAT_JPEG:
+		break;
+	}
+
+	// Reads a source from its start to its end
+	class EXIFSourceStream : public EXIFStream {
+	public:
+		explicit EXIFSourceStream(EXIFSource& source)
+			: source(source), size(source.GetSize()), position(0) {}
+		bool IsValid() const override {
+			return true;
+		}
+		const uint8_t* GetBuffer(unsigned desiredLength) override {
+			// checked before the allocation, whose size comes from the file
+			if (desiredLength > size - position)
+				return NULL;
+			buffer.resize(desiredLength);
+			if (!source.Read(position, buffer.data(), desiredLength))
+				return NULL;
+			position += desiredLength;
+			return buffer.data();
+		}
+		bool SkipBuffer(unsigned desiredLength) override {
+			if (desiredLength > size - position)
+				return false;
+			position += desiredLength;
+			return true;
+		}
+	private:
+		EXIFSource& source;
+		const uint64_t size;
+		uint64_t position; // never past the size
+		std::vector<uint8_t> buffer;
+	};
+	EXIFSourceStream stream(source);
 	return parseFrom(stream);
 }
 
@@ -1284,7 +1506,40 @@ int EXIFInfo::parseFromEXIFSegment(const uint8_t* buf, unsigned len) {
 	if (!std::equal(buf, buf+offs, "Exif\0\0"))
 		return PARSE_ABSENT_DATA;
 
-	const unsigned tiff_header_start = offs;
+	return parseTIFF(buf, len, offs);
+}
+
+int EXIFInfo::parseFromTIFFBlock(const uint8_t* buf, unsigned len) {
+	if (!buf || len == 0)
+		return PARSE_ABSENT_DATA;
+	return parseTIFF(buf, len, 0);
+}
+
+int EXIFInfo::parseFromEXIFBox(const uint8_t* buf, unsigned len) {
+	if (!buf || len == 0)
+		return PARSE_ABSENT_DATA;
+	if (len < 4)
+		return PARSE_CORRUPT_DATA;
+	const uint32_t tiff_header_offset = EntryParser::parse32(buf, false);
+	if (tiff_header_offset >= len - 4)
+		return PARSE_CORRUPT_DATA;
+	buf += 4 + tiff_header_offset;
+	len -= 4 + tiff_header_offset;
+	// some writers keep the "Exif\0\0" of a JPEG segment without counting it in the offset
+	const int ret = parseFromEXIFSegment(buf, len);
+	return ret == PARSE_ABSENT_DATA ? parseTIFF(buf, len, 0) : ret;
+}
+
+//
+// Parse an EXIF block, which is a TIFF structure: its header, then the IFDs, at offsets
+// relative to the header.
+//
+// PARAM: 'buf' buffer holding the block
+// PARAM: 'len' length of buffer
+// PARAM: 'tiff_header_start' position of the TIFF header in the buffer
+//
+int EXIFInfo::parseTIFF(const uint8_t* buf, unsigned len, unsigned tiff_header_start) {
+	unsigned offs; // current offset into buffer
 	bool alignIntel;
 	if (const int ret = ParseTIFFHeader(buf, len, tiff_header_start, alignIntel, offs))
 		return ret;
@@ -1358,6 +1613,348 @@ int EXIFInfo::parseFromEXIFSegment(const uint8_t* buf, unsigned len) {
 }
 
 //
+// Collects the metadata of a TIFF file into an EXIF block, i.e. a TIFF structure small
+// enough to be held in memory, for parseTIFF(). In a file, the IFDs and the values they
+// point to can be anywhere among the image data, at offsets of 64 bits in a BigTIFF, whose
+// counts and entries are larger too; the block holds copies of them, in the byte order of
+// the file and always in the classic format. This is the only place where offsets of a file
+// are followed: each is range checked by ReadSource(), and the limits below bound the
+// memory and the time a crafted file can take.
+//
+// Only the first IFD and its Exif and GPS sub-IFDs are read: the next IFDs are the other
+// pages of the file, and the generic SubIFDs (tag 330) hold other versions of the image.
+//
+class TIFFCollector {
+public:
+	TIFFCollector(EXIFSource& _source)
+		: ImageWidth(0), ImageHeight(0), source(_source), alignIntel(false), bigTIFF(false), isReduced(false) {}
+
+	int Collect() {
+		std::vector<uint8_t> header;
+		if (!ReadSource(source, 0, 8, header))
+			return PARSE_CORRUPT_DATA;
+		alignIntel = header[0] == 'I';
+		bigTIFF = EntryParser::parse16(&header[2], alignIntel) == 43;
+		uint64_t first_ifd;
+		if (bigTIFF) {
+			// 2 bytes: size of the offsets, always 8; 2 bytes: 0; 8 bytes: first IFD
+			if (EntryParser::parse16(&header[4], alignIntel) != 8 || EntryParser::parse16(&header[6], alignIntel) != 0 ||
+				!ReadSource(source, 8, 8, header))
+				return PARSE_CORRUPT_DATA;
+			first_ifd = EntryParser::parse64(header.data(), alignIntel);
+		} else {
+			first_ifd = EntryParser::parse32(&header[4], alignIntel);
+		}
+		Block.assign(8, 0);
+		Block[0] = Block[1] = alignIntel ? 'I' : 'M';
+		Store(2, 42, 2);
+		const uint32_t ifd(CopyIFD(first_ifd, 0));
+		if (ifd == 0)
+			return PARSE_CORRUPT_DATA;
+		Store(4, ifd, 4);
+		if (isReduced)
+			ImageWidth = ImageHeight = 0;
+		return PARSE_SUCCESS;
+	}
+
+	std::vector<uint8_t> Block; // the EXIF block, without the XMP
+	std::vector<uint8_t> XMP; // the XMP packet
+	uint32_t ImageWidth, ImageHeight; // size of the image; 0 if the first IFD only holds a thumbnail
+
+private:
+	enum : uint32_t {
+		MAX_ENTRIES = 4096, // of an IFD; real ones have a few dozens
+		MAX_VALUE_SIZE = 64*1024, // of a tag, in bytes
+		MAX_MAKERNOTE_SIZE = 1024*1024,
+		MAX_BLOCK_SIZE = 16*1024*1024 // of all copied values, without the XMP
+	};
+
+	// Copy an IFD to the end of the block and return its offset there, 0 if it can not be read;
+	// 'parent' is the tag that points to it, 0 for the first IFD
+	uint32_t CopyIFD(uint64_t offset, uint16_t parent) {
+		const bool isFirst(parent == 0);
+		// an entry is the tag, the format, the count of values, and the values or, if they
+		// do not fit, their offset; the last two are 4 bytes each, 8 in a BigTIFF
+		const uint32_t countSize(bigTIFF ? 8 : 2), entrySize(bigTIFF ? 20 : 12), offsetSize(bigTIFF ? 8 : 4);
+		std::vector<uint8_t> entries;
+		if (offset < (bigTIFF ? 16u : 8u) || !ReadSource(source, offset, countSize, entries))
+			return 0;
+		const uint64_t num_entries(bigTIFF ? EntryParser::parse64(entries.data(), alignIntel) : EntryParser::parse16(entries.data(), alignIntel));
+		if (num_entries == 0 || num_entries > MAX_ENTRIES || !ReadSource(source, offset + countSize, num_entries * entrySize, entries))
+			return 0;
+		const size_t ifd(Append(2 + (size_t)num_entries * 12 + 4));
+		uint32_t num_copied(0);
+		// as in parseTIFF(), only the first entry of each tag counts; it matters more here,
+		// where each entry can take a read of the file
+		std::bitset<65536> seenTags;
+		for (uint32_t i=0; i<(uint32_t)num_entries; ++i) {
+			const uint8_t* const entry(&entries[i * entrySize]);
+			const uint16_t tag(EntryParser::parse16(entry, alignIntel));
+			if (seenTags.test(tag))
+				continue;
+			seenTags.set(tag);
+			uint16_t format(EntryParser::parse16(entry + 2, alignIntel));
+			const uint64_t count(ParseOffset(entry + 4));
+			const uint32_t valueSize(FormatSize(format));
+			// the count is limited first, so that the size in bytes can not wrap
+			if (valueSize == 0 || count == 0 || count > MAX_BLOCK_SIZE)
+				continue;
+			const uint64_t size(count * valueSize);
+			const uint8_t* const inlined(entry + 4 + offsetSize);
+			const bool isInlined(size <= offsetSize);
+			const bool isSingle(count == 1 && isInlined);
+			std::vector<uint8_t> value;
+			switch (tag) {
+			case 0x00fe: // NewSubfileType: 1 for a reduced resolution version of another image
+				if (isFirst && isSingle)
+					isReduced = (ParseInteger(inlined, format) & 1) != 0;
+				continue;
+			case 0x0100:
+				if (isFirst && isSingle)
+					ImageWidth = ParseInteger(inlined, format);
+				continue;
+			case 0x0101:
+				if (isFirst && isSingle)
+					ImageHeight = ParseInteger(inlined, format);
+				continue;
+			case 0x0111: // StripOffsets
+			case 0x0117: // StripByteCounts
+			case 0x0140: // ColorMap
+			case 0x0144: // TileOffsets
+			case 0x0145: // TileByteCounts
+			case 0x8649: // Photoshop resources
+			case 0x8773: // ICC profile
+				// not parsed, and often large: not worth a read of the file
+				continue;
+			case 0x02bc:
+				// XMP: parsed on its own, after the block, for the precedence between the two
+				// to be the same as in a JPEG; the GPS IFD has no such tag
+				if (parent != 0x8825 && EntryParser::IsXMPFormat(format) && XMP.empty() && !isInlined && size <= MAX_XMP_SIZE && !ReadSource(source, ParseOffset(inlined), size, XMP))
+					XMP.clear();
+				continue;
+			case 0x8769:
+			case 0x8825: {
+				// the Exif and GPS sub-IFDs; inside another sub-IFD the pointers mean nothing.
+				// A pointer is a LONG or an IFD, or in a BigTIFF a LONG8 or an IFD8: these do
+				// not fit in a classic entry, whose 4 bytes must not be read as 8
+				const bool isPointer(isSingle && (format == 4 || format == 13 || format == 16 || format == 18));
+				const uint32_t sub_ifd(isFirst && isPointer ?
+					CopyIFD(valueSize == 8 ? EntryParser::parse64(inlined, alignIntel) : EntryParser::parse32(inlined, alignIntel), tag) : 0);
+				if (sub_ifd == 0)
+					continue;
+				value.resize(4);
+				Store(value, 0, sub_ifd, 4);
+				format = 4;
+				break; }
+			}
+			if (value.empty()) {
+				if (size > (tag == 0x927c ? MAX_MAKERNOTE_SIZE : MAX_VALUE_SIZE) || Block.size() + size > MAX_BLOCK_SIZE)
+					continue;
+				if (isInlined)
+					value.assign(inlined, inlined + size);
+				else
+				if (!ReadSource(source, ParseOffset(inlined), size, value))
+					continue;
+			}
+			const size_t copy(ifd + 2 + num_copied++ * 12);
+			Store(copy, tag, 2);
+			Store(copy + 2, format, 2);
+			Store(copy + 4, (uint32_t)count, 4);
+			size_t data(copy + 8);
+			if (value.size() > 4) {
+				data = Append(value.size());
+				Store(copy + 8, (uint32_t)data, 4);
+			}
+			std::copy(value.begin(), value.end(), Block.begin() + (std::ptrdiff_t)data);
+		}
+		Store(ifd, num_copied, 2);
+		return (uint32_t)ifd;
+	}
+
+	// Size in bytes of a value of the given format, 0 if there is no such format; those of
+	// 8 bytes a BigTIFF adds (16 to 18) only carry sub-IFD offsets here
+	static uint32_t FormatSize(uint16_t format) {
+		static const uint8_t sizes[] = {0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4, 0, 0, 8, 8, 8};
+		return format < sizeof(sizes) ? sizes[format] : 0;
+	}
+	uint64_t ParseOffset(const uint8_t* buf) const {
+		return bigTIFF ? EntryParser::parse64(buf, alignIntel) : EntryParser::parse32(buf, alignIntel);
+	}
+	// the first SHORT, LONG or, in a BigTIFF, LONG8 of a value stored in its entry, which the
+	// caller checks; 0 for any other format, and for a number over 32 bits
+	uint32_t ParseInteger(const uint8_t* buf, uint16_t format) const {
+		switch (format) {
+		case 3: return EntryParser::parse16(buf, alignIntel);
+		case 4: return EntryParser::parse32(buf, alignIntel);
+		case 16: {
+			const uint64_t value(EntryParser::parse64(buf, alignIntel));
+			return value <= UINT32_MAX ? (uint32_t)value : 0; }
+		}
+		return 0;
+	}
+	// Add zeros at the end of the block, at an even offset as TIFF wants, and return it
+	size_t Append(size_t size) {
+		const size_t offset((Block.size() + 1) & ~(size_t)1);
+		Block.resize(offset + size, 0);
+		return offset;
+	}
+	void Store(std::vector<uint8_t>& buf, size_t offset, uint32_t value, unsigned size) const {
+		for (unsigned i=0; i<size; ++i)
+			buf[offset + (alignIntel ? i : size-1-i)] = (uint8_t)(value >> (8*i));
+	}
+	void Store(size_t offset, uint32_t value, unsigned size) {
+		Store(Block, offset, value, size);
+	}
+
+	EXIFSource& source;
+	bool alignIntel; // byte order of the file
+	bool bigTIFF;
+	bool isReduced; // the first IFD is a thumbnail, as in most raw formats based on TIFF
+};
+
+int EXIFInfo::parseFromTIFFFile(EXIFSource& source) {
+	TIFFCollector tiff(source);
+	if (const int ret = tiff.Collect())
+		return ret;
+	if (const int ret = parseTIFF(tiff.Block.data(), (unsigned)tiff.Block.size(), 0))
+		return ret;
+	Fields |= FIELD_EXIF;
+	// the size of the image itself, unless the EXIF one is there
+	if (ImageWidth == 0 && ImageHeight == 0 && tiff.ImageWidth != 0 && tiff.ImageHeight != 0) {
+		ImageWidth = tiff.ImageWidth;
+		ImageHeight = tiff.ImageHeight;
+		SetField(FIELD_ID_ImageWidth);
+		SetField(FIELD_ID_ImageHeight);
+	}
+#ifndef TINYEXIF_NO_XMP_SUPPORT
+	if (!tiff.XMP.empty() && parseFromXMPSegmentXML((const char*)tiff.XMP.data(), (unsigned)tiff.XMP.size()) == PARSE_SUCCESS)
+		Fields |= FIELD_XMP;
+#endif // TINYEXIF_NO_XMP_SUPPORT
+	return PARSE_SUCCESS;
+}
+
+//
+// Parse a JPEG XL container (ISO/IEC 18181-2), a sequence of boxes:
+//  4 bytes: size of the box, header included; 1 if it is in the 8 bytes that follow the
+//           type, 0 if the box extends to the end of the file
+//  4 bytes: type
+// The metadata boxes can be before or after the ones holding the image, which are skipped
+// without being read:
+//  "Exif": see parseFromEXIFBox()
+//  "xml ": an XML document, most often the XMP packet
+//  "brob": the 4-byte type of another box, then its content, compressed with Brotli
+//
+int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor, void* userData) {
+	const unsigned MAX_BOXES = 65536; // an image can be split in many
+	const unsigned MAX_METADATA_BOXES = 8; // of each type; tried until one can be parsed
+	const uint32_t MAX_EXIF_SIZE = 16*1024*1024; // of an EXIF box, both compressed and not
+	struct Box {
+		uint64_t offset, size; // of the content
+		bool compressed;
+		// Read the content, and decompress it if it has to be
+		int Read(EXIFSource& source, uint32_t maxSize, EXIFDecompressor decompressor, void* userData, std::vector<uint8_t>& data) const {
+			if (size == 0) // not even a compressed box can be empty
+				return PARSE_CORRUPT_DATA;
+			if (compressed && decompressor == NULL)
+				return PARSE_COMPRESSED_DATA;
+			if (size > maxSize || !ReadSource(source, offset, size, data))
+				return PARSE_CORRUPT_DATA;
+			if (compressed) {
+				std::vector<uint8_t> output;
+				if (!decompressor(data.data(), data.size(), output, maxSize, userData) || output.size() > maxSize)
+					return PARSE_CORRUPT_DATA;
+				data.swap(output);
+			}
+			return data.empty() ? PARSE_CORRUPT_DATA : PARSE_SUCCESS;
+		}
+	};
+	std::vector<Box> exifs, xmls;
+	const uint64_t fileSize(source.GetSize());
+	uint64_t position(sizeof(JXL_SIGNATURE));
+	std::vector<uint8_t> header;
+	// a malformed box ends the search, as the position of the next one is unknown; what was
+	// found before it is still good
+	for (unsigned i=0; i<MAX_BOXES && position<fileSize; ++i) {
+		if (!ReadSource(source, position, 8, header))
+			break;
+		uint64_t size(EntryParser::parse32(header.data(), false));
+		uint32_t headerSize(8);
+		uint32_t type(EntryParser::parse32(&header[4], false));
+		if (size == 1) {
+			if (!ReadSource(source, position + 8, 8, header))
+				break;
+			size = EntryParser::parse64(header.data(), false);
+			headerSize = 16;
+		} else
+		if (size == 0) {
+			size = fileSize - position;
+		}
+		if (size < headerSize || size > fileSize - position)
+			break;
+		Box box = {position + headerSize, size - headerSize, false};
+		if (type == 0x62726f62) { // "brob"
+			if (box.size < 4) {
+				position += size;
+				continue;
+			}
+			if (!ReadSource(source, box.offset, 4, header))
+				break;
+			type = EntryParser::parse32(header.data(), false);
+			box.offset += 4;
+			box.size -= 4;
+			box.compressed = true;
+		}
+		if (type == 0x45786966 && exifs.size() < MAX_METADATA_BOXES) // "Exif"
+			exifs.push_back(box);
+		else
+		if (type == 0x786d6c20 && xmls.size() < MAX_METADATA_BOXES) // "xml "
+			xmls.push_back(box);
+		position += size;
+	}
+
+	// the EXIF first, wherever it is, as the XMP parser needs the camera maker
+	int error(PARSE_ABSENT_DATA);
+	const auto setError = [&error](int ret) {
+		// that a decompressor is missing matters the most, as the caller can do something about it
+		if (error == PARSE_ABSENT_DATA || ret == PARSE_COMPRESSED_DATA)
+			error = ret;
+	};
+	std::vector<uint8_t> data;
+	bool isCompressed(false);
+	for (const Box& box: exifs) {
+		int ret(box.Read(source, MAX_EXIF_SIZE, decompressor, userData, data));
+		if (ret == PARSE_SUCCESS) {
+			ret = parseFromEXIFBox(data.data(), (unsigned)data.size());
+			if (ret == PARSE_SUCCESS) {
+				Fields |= FIELD_EXIF;
+				break;
+			}
+			clear(); // what the box gave before it turned out to be corrupt
+		}
+		setError(ret);
+		if (ret == PARSE_COMPRESSED_DATA)
+			isCompressed = true;
+	}
+	SetFieldIf(FIELD_ID_CompressedEXIF, isCompressed);
+#ifndef TINYEXIF_NO_XMP_SUPPORT
+	uint32_t maxSize(MAX_XMP_SIZE); // of all the boxes tried, so that several take no longer than one
+	for (const Box& box: xmls) {
+		if (Fields & FIELD_XMP)
+			break;
+		int ret(box.Read(source, maxSize, decompressor, userData, data));
+		if (ret == PARSE_SUCCESS)
+			maxSize -= (uint32_t)data.size();
+		if (ret == PARSE_SUCCESS && (ret=parseFromXMPSegmentXML((const char*)data.data(), (unsigned)data.size())) == PARSE_SUCCESS)
+			Fields |= FIELD_XMP;
+		else
+			setError(ret);
+		SetFieldIf(FIELD_ID_CompressedXMP, ret == PARSE_COMPRESSED_DATA);
+	}
+#endif // TINYEXIF_NO_XMP_SUPPORT
+	return (Fields & FIELD_ALL) ? (int)PARSE_SUCCESS : error;
+}
+
+//
 // Parsing function for the index of a Multi-Picture Format (MPF, CIPA DC-007) file:
 // the APP2 segment "MPF\0", followed by a TIFF header of its own, with its own byte
 // order, and the MP Index IFD. Its MP Entry tag holds one 16-byte entry per image
@@ -1415,6 +2012,194 @@ int EXIFInfo::parseFromMPFSegment(const uint8_t* buf, unsigned len, uint64_t off
 
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 
+// Helpers of parseFromXMPSegmentXML().
+// The properties can be split among several rdf:Description elements, usually one per
+// namespace, as exiftool and the Adobe toolkit write them; they all describe the same
+// image, so they are searched in order as if they were one, and a value that is malformed
+// or out of range does not hide a valid one in a later description.
+namespace {
+struct ParseXMP {
+	// the rdf:Description that follows the given one, NULL if it is the last;
+	// an element of any other name stands alone
+	static const tinyxml2::XMLElement* Next(const tinyxml2::XMLElement* document) {
+		return 0 == strcmp(document->Name(), "rdf:Description") ? document->NextSiblingElement("rdf:Description") : NULL;
+	}
+	// find the text of a property in a single description, stored either as an attribute or
+	// as a child element; NULL if there is none
+	static const char* Text(const tinyxml2::XMLElement* document, const char* name) {
+		const char* const szAttribute(document->Attribute(name));
+		if (szAttribute != NULL)
+			return szAttribute;
+		const tinyxml2::XMLElement* const element(document->FirstChildElement(name));
+		return element != NULL ? element->GetText() : NULL;
+	}
+	// true if any of the descriptions has the property
+	static bool Has(const tinyxml2::XMLElement* document, const char* name) {
+		for (; document != NULL; document = Next(document))
+			if (Text(document, name) != NULL)
+				return true;
+		return false;
+	}
+	// fetch a property from the first description where its text can be parsed;
+	// leaves 'value' untouched if there is none
+	template <typename T>
+	static bool Value(const tinyxml2::XMLElement* document, const char* name, T& value) {
+		for (; document != NULL; document = Next(document)) {
+			const char* const szText(Text(document, name));
+			if (szText != NULL && Parse(szText, value))
+				return true;
+		}
+		return false;
+	}
+	// true if any of the descriptions is about the given subject
+	static bool IsAbout(const tinyxml2::XMLElement* document, const char* subject) {
+		for (; document != NULL; document = Next(document)) {
+			const char* const szAbout(document->Attribute("rdf:about"));
+			if (szAbout != NULL && 0 == strcasecmp(szAbout, subject))
+				return true;
+		}
+		return false;
+	}
+	// parse a number, or a rational one stored as string fraction;
+	// only a finite result is stored: a zero denominator divides to inf or NaN
+	static bool Parse(const char* szText, double& value) {
+		const char* const szSlash(strchr(szText, '/'));
+		if (szSlash == NULL)
+			return Tools::strToDouble(szText, value);
+		double numerator(0), denominator(0);
+		return Tools::strToDouble(std::string(szText, szSlash).c_str(), numerator) &&
+			Tools::strToDouble(szSlash + 1, denominator) &&
+			AssignFinite(value, numerator/denominator);
+	}
+	// same as previous function but with unsigned int results;
+	// values too large for uint32_t (a video item longer than 4GiB, for example) saturate
+	// at UINT32_MAX instead of silently wrapping, and text that is not one whole number,
+	// with no digits at all or with other text after them, is reported as absent instead
+	// of as a zero or as the digits alone; strtoull, not strtoul, is used so the range
+	// check is meaningful where unsigned long is only 32 bits wide.
+	// note UINT32_MAX doubles as the "absent" sentinel of seven fields fed from here -
+	// Distortion.DewarpFlag and the six GPano pixel counts - so for those a saturated
+	// value reads back as absent through their hasXxx(); fail-safe, but not distinguishable.
+	//
+	// The double overload above has the same collision with its own sentinel: strtod
+	// parses "1.7976931348623157e308" to exactly DBL_MAX, which clear() uses to mean
+	// absent, so an XMP file carrying that literal sets the field and still reads back
+	// as absent through hasAltitude(), hasRelativeAltitude(), hasOrientation() (Roll,
+	// Pitch and Yaw), hasPosePitchDegrees(), hasPoseRollDegrees() and
+	// hasPoseHeadingDegrees() - every DBL_MAX-sentinelled accessor this path can feed;
+	// hasLatLon() and hasSpeed() also use DBL_MAX but are fed from EXIF rationals and
+	// floats, neither of which can produce it. HasField()/GetFields() report it present,
+	// so the two presence APIs disagree on this one input. The sentinels are part of
+	// the public contract of those accessors and cannot be changed without breaking
+	// every existing caller, so this is documented rather than fixed; HasField() is
+	// the accurate answer where the two differ. Both collisions need a value at the
+	// very edge of the type to trigger and both fail towards "absent".
+	static bool Parse(const char* szText, uint32_t& value) {
+		// strtoull negates a negative input rather than rejecting it, so "-1" would
+		// come back as ULLONG_MAX and saturate onto the UINT32_MAX absence sentinel;
+		// a pixel count or a flag is never negative, so reject the sign outright
+		const char* szValue(szText);
+		while (isspace((unsigned char)*szValue))
+			++szValue;
+		if (*szValue == '-')
+			return false;
+		char* szEnd(NULL);
+		errno = 0;
+		// base 10, not 0: these are decimal XMP integers, not C literals, so neither
+		// a 0x prefix nor a leading zero should change how they are read
+		const unsigned long long ullValue(strtoull(szValue, &szEnd, 10));
+		if (!Tools::isWholeNumber(szValue, szEnd))
+			return false;
+		value = (errno == ERANGE || ullValue > UINT32_MAX ? UINT32_MAX : (uint32_t)ullValue);
+		return true;
+	}
+	// same as previous function but for the 16bit fields, for which a value too large is out
+	// of range rather than truncated or saturated
+	static bool Parse(const char* szText, uint16_t& value) {
+		uint32_t value32(0);
+		if (!Parse(szText, value32) || value32 > UINT16_MAX)
+			return false;
+		value = (uint16_t)value32;
+		return true;
+	}
+	static bool Parse(const char* szText, std::string& value) {
+		value = szText;
+		return true;
+	}
+	// the DewarpData string has the following format:
+	// date;Fx,Fy,Cx,Cy,K1,K2,P1,P2,K3
+	// , where Fx, Fy are focal lengths in pixels, Cx, Cy are optical center offsets from the image center in pixels;
+	// one malformed item invalidates the whole list, so that the distortion fields stay
+	// absent instead of half populated
+	static bool Parse(const char* szText, std::vector<double>& params) {
+		const char* const szParams(strchr(szText, ';'));
+		if (szParams == NULL)
+			return false;
+		std::vector<double> values;
+		std::stringstream ss(szParams + 1);
+		std::string item;
+		while (std::getline(ss, item, ',')) {
+			// strtod, not std::stod: this is attacker controlled XMP text and
+			// std::stod throws on a non-numeric or an out-of-range item, an exception
+			// nothing between here and parseFrom() catches - it would abort the
+			// process instead of returning one of the documented error codes
+			double value(0);
+			if (values.size() == 9 || !Tools::strToDouble(item.c_str(), value))
+				return false;
+			values.push_back(value);
+		}
+		if (values.size() != 9)
+			return false;
+		params.swap(values);
+		return true;
+	}
+	// true if the given mime type names a video; mime types are case insensitive
+	static bool IsVideoMime(const std::string& mime) {
+		std::string lower(mime);
+		for (std::string::iterator it=lower.begin(); it!=lower.end(); ++it)
+			*it = (char)tolower((unsigned char)*it);
+		return lower.compare(0, 6, "video/") == 0;
+	}
+	// fetch the mime type and the byte length of the first video item listed in the
+	// GCamera:MotionPhoto container directory:
+	//  Container:Directory / rdf:Seq / rdf:li / Container:Item[Item:Mime, Item:Length]
+	// some writers spell the container namespace "GContainer" and fold the item
+	// namespace into the attribute name, so both spellings are tried;
+	// this is XMP from an untrusted file, so every step of the walk may be missing;
+	// 'hasLength' reports whether the item carried a length, which the caller needs
+	// as this can not mark the field itself
+	static bool VideoItem(const tinyxml2::XMLElement* document, std::string& mime, uint32_t& length, bool& hasLength) {
+		const char* const szDirectories[2] = {"Container:Directory", "GContainer:Directory"};
+		const char* const szItems[2] = {"Container:Item", "GContainer:Item"};
+		for (unsigned i=0; i<2; ++i) {
+			// (a directory without a video does not hide one in a later description)
+			for (const tinyxml2::XMLElement* description(document); description != NULL; description = Next(description)) {
+				const tinyxml2::XMLElement* const directory(description->FirstChildElement(szDirectories[i]));
+				const tinyxml2::XMLElement* const seq(directory != NULL ? directory->FirstChildElement("rdf:Seq") : NULL);
+				for (const tinyxml2::XMLElement* li(seq != NULL ? seq->FirstChildElement("rdf:li") : NULL); li != NULL; li=li->NextSiblingElement("rdf:li")) {
+					const tinyxml2::XMLElement* const item(li->FirstChildElement(szItems[i]));
+					if (item == NULL)
+						continue;
+					std::string itemMime;
+					if (!Value(item, "Item:Mime", itemMime) &&
+						!Value(item, "GContainer:ItemMime", itemMime))
+						continue;
+					if (!IsVideoMime(itemMime))
+						continue;
+					mime = itemMime;
+					// a container item may legitimately omit its length
+					hasLength =
+						Value(item, "Item:Length", length) ||
+						Value(item, "GContainer:ItemLength", length);
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+};
+} // namespace
+
 //
 // Main parsing function for a XMP segment.
 // Do a sanity check by looking for bytes "http://ns.adobe.com/xap/1.0/\0".
@@ -1435,12 +2220,16 @@ int EXIFInfo::parseFromXMPSegment(const uint8_t* buf, unsigned len) {
 	return parseFromXMPSegmentXML((const char*)(buf + offs), len - offs);
 }
 int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
+	if (!szXML || len == 0)
+		return PARSE_ABSENT_DATA;
 	// Skip xpacket end section so that tinyxml2 lib parses the section correctly.
 	const char* szEnd(Tools::strrnstr(szXML, "<?xpacket end=", len));
 	if (szEnd != NULL)
 		len = (unsigned)(szEnd - szXML);
 
 	// Try parsing the XML packet.
+	if (len > MAX_XMP_SIZE || !Tools::isBoundedXML(szXML, szXML + len))
+		return PARSE_ABSENT_DATA;
 	tinyxml2::XMLDocument doc;
 	const tinyxml2::XMLElement* document;
 	if (doc.Parse(szXML, len) != tinyxml2::XML_SUCCESS ||
@@ -1449,145 +2238,14 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 		(document=document->FirstChildElement("rdf:Description")) == NULL)
 		return PARSE_ABSENT_DATA;
 
-	struct ParseXMP	{
-		// try yo fetch the value both from the attribute and child element
-		// and parse if needed rational numbers stored as string fraction;
-		// only a finite result is stored: a zero denominator divides to inf or NaN
-		static bool Value(const tinyxml2::XMLElement* document, const char* name, double& value) {
-			const char* szAttribute = document->Attribute(name);
-			if (szAttribute == NULL) {
-				const tinyxml2::XMLElement* const element(document->FirstChildElement(name));
-				if (element == NULL || (szAttribute=element->GetText()) == NULL)
-					return false;
-			}
-			std::vector<std::string> values;
-			Tools::strSplit(szAttribute, '/', values);
-			double numerator(0), denominator(0);
-			switch (values.size()) {
-			case 1: return Tools::strToDouble(values.front().c_str(), value);
-			case 2: return Tools::strToDouble(values.front().c_str(), numerator) &&
-				Tools::strToDouble(values.back().c_str(), denominator) &&
-				AssignFinite(value, numerator/denominator);
-			}
-			return false;
-		}
-		// same as previous function but with unsigned int results;
-		// values too large for uint32_t (a video item longer than 4GiB, for example) saturate
-		// at UINT32_MAX instead of silently wrapping, and text that is not one whole number,
-		// with no digits at all or with other text after them, is reported as absent instead
-		// of as a zero or as the digits alone; strtoull, not strtoul, is used so the range
-		// check is meaningful where unsigned long is only 32 bits wide.
-		// note UINT32_MAX doubles as the "absent" sentinel of seven fields fed from here -
-		// Distortion.DewarpFlag and the six GPano pixel counts - so for those a saturated
-		// value reads back as absent through their hasXxx(); fail-safe, but not distinguishable.
-		//
-		// The double overload above has the same collision with its own sentinel: strtod
-		// parses "1.7976931348623157e308" to exactly DBL_MAX, which clear() uses to mean
-		// absent, so an XMP file carrying that literal sets the field and still reads back
-		// as absent through hasAltitude(), hasRelativeAltitude(), hasOrientation() (Roll,
-		// Pitch and Yaw), hasPosePitchDegrees(), hasPoseRollDegrees() and
-		// hasPoseHeadingDegrees() - every DBL_MAX-sentinelled accessor this path can feed;
-		// hasLatLon() and hasSpeed() also use DBL_MAX but are fed from EXIF rationals and
-		// floats, neither of which can produce it. HasField()/GetFields() report it present,
-		// so the two presence APIs disagree on this one input. The sentinels are part of
-		// the public contract of those accessors and cannot be changed without breaking
-		// every existing caller, so this is documented rather than fixed; HasField() is
-		// the accurate answer where the two differ. Both collisions need a value at the
-		// very edge of the type to trigger and both fail towards "absent".
-		static bool Value(const tinyxml2::XMLElement* document, const char* name, uint32_t& value) {
-			const char* szAttribute = document->Attribute(name);
-			if (szAttribute == NULL) {
-				const tinyxml2::XMLElement* const element(document->FirstChildElement(name));
-				if (element == NULL || (szAttribute = element->GetText()) == NULL)
-					return false;
-			}
-			// strtoull negates a negative input rather than rejecting it, so "-1" would
-			// come back as ULLONG_MAX and saturate onto the UINT32_MAX absence sentinel;
-			// a pixel count or a flag is never negative, so reject the sign outright
-			const char* szValue(szAttribute);
-			while (isspace((unsigned char)*szValue))
-				++szValue;
-			if (*szValue == '-')
-				return false;
-			char* szEnd(NULL);
-			errno = 0;
-			// base 10, not 0: these are decimal XMP integers, not C literals, so neither
-			// a 0x prefix nor a leading zero should change how they are read
-			const unsigned long long ullValue(strtoull(szValue, &szEnd, 10));
-			if (!Tools::isWholeNumber(szValue, szEnd))
-				return false;
-			value = (errno == ERANGE || ullValue > UINT32_MAX ? UINT32_MAX : (uint32_t)ullValue);
-			return true;
-		}
-		// same as previous function but with std::string
-		static bool Value(const tinyxml2::XMLElement* document, const char* name, std::string& value) {
-			const char* szAttribute = document->Attribute(name);
-			if (szAttribute == NULL) {
-				const tinyxml2::XMLElement* const element(document->FirstChildElement(name));
-				if (element == NULL || (szAttribute = element->GetText()) == NULL)
-					return false;
-			}
-			value = std::string(szAttribute);
-			return true;
-		}
-		// true if the given mime type names a video; mime types are case insensitive
-		static bool IsVideoMime(const std::string& mime) {
-			std::string lower(mime);
-			for (std::string::iterator it=lower.begin(); it!=lower.end(); ++it)
-				*it = (char)tolower((unsigned char)*it);
-			return lower.compare(0, 6, "video/") == 0;
-		}
-		// fetch the mime type and the byte length of the first video item listed in the
-		// GCamera:MotionPhoto container directory:
-		//  Container:Directory / rdf:Seq / rdf:li / Container:Item[Item:Mime, Item:Length]
-		// some writers spell the container namespace "GContainer" and fold the item
-		// namespace into the attribute name, so both spellings are tried;
-		// this is XMP from an untrusted file, so every step of the walk may be missing;
-		// 'hasLength' reports whether the item carried a length, which the caller needs
-		// as this being a static of a local struct keeps it from marking the field itself
-		static bool VideoItem(const tinyxml2::XMLElement* document, std::string& mime, uint32_t& length, bool& hasLength) {
-			const char* const szDirectories[2] = {"Container:Directory", "GContainer:Directory"};
-			const char* const szItems[2] = {"Container:Item", "GContainer:Item"};
-			for (unsigned i=0; i<2; ++i) {
-				const tinyxml2::XMLElement* const directory(document->FirstChildElement(szDirectories[i]));
-				if (directory == NULL)
-					continue;
-				const tinyxml2::XMLElement* const seq(directory->FirstChildElement("rdf:Seq"));
-				if (seq == NULL)
-					continue;
-				for (const tinyxml2::XMLElement* li(seq->FirstChildElement("rdf:li")); li != NULL; li=li->NextSiblingElement("rdf:li")) {
-					const tinyxml2::XMLElement* const item(li->FirstChildElement(szItems[i]));
-					if (item == NULL)
-						continue;
-					std::string itemMime;
-					if (!Value(item, "Item:Mime", itemMime) &&
-						!Value(item, "GContainer:ItemMime", itemMime))
-						continue;
-					if (!IsVideoMime(itemMime))
-						continue;
-					mime = itemMime;
-					// a container item may legitimately omit its length
-					hasLength =
-						Value(item, "Item:Length", length) ||
-						Value(item, "GContainer:ItemLength", length);
-					return true;
-				}
-			}
-			return false;
-		}
-	};
-
 	// Try parsing the XMP content for tiff details.
 	// these fill the same fields as their EXIF counterparts, so either source
 	// finding one counts as present; they are all read by ParseXMP, like every other
 	// XMP number: tinyxml2's QueryDoubleAttribute would cut the XMP rationals of the
 	// resolutions ("300/1") at the slash, and its QueryUnsignedAttribute accepts text
-	// after the digits and wraps a negative value around; a value too large for the
-	// 16bit fields is out of range rather than truncated
-	uint32_t orientation(0), resolutionUnit(0);
-	if (Orientation == 0 &&
-		SetFieldIf(FIELD_ID_Orientation, ParseXMP::Value(document, "tiff:Orientation", orientation) && orientation <= UINT16_MAX))
-		Orientation = (uint16_t)orientation;
+	// after the digits and wraps a negative value around
+	if (Orientation == 0)
+		SetFieldIf(FIELD_ID_Orientation, ParseXMP::Value(document, "tiff:Orientation", Orientation));
 	if (ImageWidth == 0 && ImageHeight == 0) {
 		SetFieldIf(FIELD_ID_ImageWidth, ParseXMP::Value(document, "tiff:ImageWidth", ImageWidth));
 		if (!SetFieldIf(FIELD_ID_ImageHeight, ParseXMP::Value(document, "tiff:ImageHeight", ImageHeight)))
@@ -1596,13 +2254,11 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 	if (XResolution == 0 && YResolution == 0 && ResolutionUnit == 0) {
 		SetFieldIf(FIELD_ID_XResolution, ParseXMP::Value(document, "tiff:XResolution", XResolution));
 		SetFieldIf(FIELD_ID_YResolution, ParseXMP::Value(document, "tiff:YResolution", YResolution));
-		if (SetFieldIf(FIELD_ID_ResolutionUnit, ParseXMP::Value(document, "tiff:ResolutionUnit", resolutionUnit) && resolutionUnit <= UINT16_MAX))
-			ResolutionUnit = (uint16_t)resolutionUnit;
+		SetFieldIf(FIELD_ID_ResolutionUnit, ParseXMP::Value(document, "tiff:ResolutionUnit", ResolutionUnit));
 	}
 
 	// Try parsing the XMP content for supported maker's info.
-	const char* szAbout(document->Attribute("rdf:about"));
-	if (0 == strcasecmp(Make.c_str(), "DJI") || (szAbout != NULL && 0 == strcasecmp(szAbout, "DJI Meta Data"))) {
+	if (0 == strcasecmp(Make.c_str(), "DJI") || ParseXMP::IsAbout(document, "DJI Meta Data")) {
 		// the absolute altitude needs a GPS fix, and without one DJI marks it invalid
 		// through GpsStatus, as EXIF does through GPSStatus 'V'
 		std::string gpsStatus;
@@ -1623,34 +2279,10 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 			SetFieldIf(FIELD_ID_GeoLocation_SpeedY, ParseXMP::Value(document, "drone-dji:FlightYSpeed", GeoLocation.SpeedY));
 		if (!HasField(FIELD_ID_GeoLocation_SpeedZ))
 			SetFieldIf(FIELD_ID_GeoLocation_SpeedZ, ParseXMP::Value(document, "drone-dji:FlightZSpeed", GeoLocation.SpeedZ));
-		std::string dewarpData;
 		SetFieldIf(FIELD_ID_Distortion_DewarpFlag, ParseXMP::Value(document, "drone-dji:DewarpFlag", Distortion.DewarpFlag));
-		// DewarpData lands in a local: the fields it feeds are marked below, where they are written
-		ParseXMP::Value(document, "drone-dji:DewarpData", dewarpData);
+		// DewarpData lands in a local: the fields it feeds are marked where they are written
 		std::vector<double> distortionParams;
-		size_t pos = dewarpData.find(';');
-		if (pos != std::string::npos) {
-			std::stringstream ss(dewarpData.substr(pos + 1));
-			std::string item;
-			while (std::getline(ss, item, ',')) {
-				// strtod, not std::stod: dewarpData is attacker controlled XMP text and
-				// std::stod throws on a non-numeric or an out-of-range item, an exception
-				// nothing between here and parseFrom() catches - it would abort the
-				// process instead of returning one of the documented error codes
-				double value(0);
-				if (!Tools::strToDouble(item.c_str(), value)) {
-					// one malformed item invalidates the whole list, so that the
-					// distortion fields stay absent instead of half populated
-					distortionParams.clear();
-					break;
-				}
-				distortionParams.push_back(value);
-			}
-		}
-		// The DewarpData string has the following format:
-		// date;Fx,Fy,Cx,Cy,K1,K2,P1,P2,K3
-		// , where Fx, Fy are focal lengths in pixels, Cx, Cy are optical center offsets from the image center in pixels
-		if (distortionParams.size() == 9) {
+		if (ParseXMP::Value(document, "drone-dji:DewarpData", distortionParams)) {
 			Distortion.K1 = distortionParams[4];
 			Distortion.K2 = distortionParams[5];
 			Distortion.P1 = distortionParams[6];
@@ -1710,7 +2342,7 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 	SetFieldIf(FIELD_ID_GPano_CroppedAreaTopPixels, ParseXMP::Value(document, "GPano:CroppedAreaTopPixels", GPano.CroppedAreaTopPixels));
 
 	// parse GCamera:MicroVideo
-	if (document->Attribute("GCamera:MicroVideo")) {
+	if (ParseXMP::Has(document, "GCamera:MicroVideo")) {
 		SetFieldIf(FIELD_ID_MicroVideo_HasMicroVideo, ParseXMP::Value(document, "GCamera:MicroVideo", MicroVideo.HasMicroVideo));
 		SetFieldIf(FIELD_ID_MicroVideo_MicroVideoVersion, ParseXMP::Value(document, "GCamera:MicroVideoVersion", MicroVideo.MicroVideoVersion));
 		SetFieldIf(FIELD_ID_MicroVideo_MicroVideoOffset, ParseXMP::Value(document, "GCamera:MicroVideoOffset", MicroVideo.MicroVideoOffset));
@@ -1719,7 +2351,7 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 	// deliberately not an "else" of the block above: the two write to disjoint fields, so a
 	// transitional file declaring both attributes reports both instead of losing one of them,
 	// and neither can overwrite the other's data
-	if (document->Attribute("GCamera:MotionPhoto")) {
+	if (ParseXMP::Has(document, "GCamera:MotionPhoto")) {
 		SetFieldIf(FIELD_ID_MicroVideo_HasMotionPhoto, ParseXMP::Value(document, "GCamera:MotionPhoto", MicroVideo.HasMotionPhoto));
 		// the container gives the video item's *length*; it is deliberately not stored in
 		// MicroVideoOffset, which is an offset from the end of the file - a different

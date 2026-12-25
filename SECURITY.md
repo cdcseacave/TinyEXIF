@@ -1,6 +1,6 @@
 # Security Policy
 
-TinyEXIF parses metadata out of untrusted JPEG files, so a bug in it is a bug in every
+TinyEXIF parses metadata out of untrusted image files, so a bug in it is a bug in every
 application that links it and opens a file it did not create. Three of the last few reports
 against this library have been the same class of issue: an attacker-controlled offset or length
 read or allocated without validation. If you have found another one, please read on.
@@ -49,10 +49,10 @@ advisory once a fix is confirmed.
 
 In scope: memory-safety bugs (out-of-bounds read/write, use-after-free, unbounded
 attacker-controlled allocation), integer overflow affecting parsing correctness or safety, and
-similar issues reachable by handing this library a crafted JPEG/EXIF/XMP file. Denial-of-service
+similar issues reachable by handing this library a crafted JPEG/TIFF/JPEG XL/EXIF/XMP file. Denial-of-service
 via pathological but *bounded* CPU/memory use is welcome to report but may be treated as
 lower-severity than an out-of-bounds access.
 
 Out of scope: issues that require the calling application to already trust the input file (this
-library assumes JPEG/EXIF/XMP content is untrusted by design), and vulnerabilities in
+library assumes the content of the file is untrusted by design), and vulnerabilities in
 dependencies (report those upstream, e.g. to [tinyxml2](https://github.com/leethomason/tinyxml2)).

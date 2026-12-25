@@ -3,7 +3,7 @@
 
 These are not real photos: each one is a minimal JPEG whose APP1 EXIF and/or
 XMP segments, and APP2 MPF index, are built to pin one specific parser
-behavior. The poc-* samples hit an out-of-bounds read, undefined-behavior
+behavior, or a minimal TIFF, BigTIFF or JPEG XL file around the same metadata. The poc-* samples hit an out-of-bounds read, undefined-behavior
 conversion, non-finite value or offset overflow that the parser used to
 perform or store, or that a new parser must not; the others cover corners of
 the format that real files reach (a GPS without a fix, mixed byte orders,
@@ -20,7 +20,7 @@ One sample is not generated here: poc-y1bit-rational-oob.jpg is the original
 190-byte input from y1bit's report of the EntryParser::Fetch(double&)
 out-of-bounds read fixed in 1.1.0, checked in byte for byte as received.
 
-All EXIF uses Motorola ("MM", big-endian) byte order so the crafted values
+All EXIF in JPEG uses Motorola ("MM", big-endian) byte order so the crafted values
 below read the same way they are written. The MPF index states a byte order
 of its own, Intel ("II") unless a sample says otherwise, as cameras write it.
 """
@@ -631,6 +631,208 @@ def mpf_entry_partial():
 	return SOI + segment(APP1, exif_image_size(640, 480)) + segment(APP2, index) + EOI
 
 
+# the metadata of the TIFF and JPEG XL samples, all values invented; the XMP as exiftool writes it, with one
+# rdf:Description per namespace and the properties as child elements
+CAMERA_XMP = (
+	"<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>"
+	'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+	'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+	'<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+	'<dc:format>image/tiff</dc:format></rdf:Description>'
+	'<rdf:Description rdf:about="" xmlns:drone-dji="http://www.dji.com/drone-dji/1.0/">'
+	'<drone-dji:GimbalYawDegree>+12.5</drone-dji:GimbalYawDegree>'
+	'<drone-dji:CalibratedFocalLength>3456.78</drone-dji:CalibratedFocalLength></rdf:Description>'
+	"</rdf:RDF></x:xmpmeta><?xpacket end='w'?>"
+).encode('ascii')
+
+# TIFF format codes used by these samples only
+FMT_BYTE = 1
+FMT_IFD8 = 18
+FORMAT_SIZES = {FMT_BYTE: 1, FMT_ASCII: 1, FMT_SHORT: 2, FMT_LONG: 4, FMT_RATIONAL: 8, FMT_IFD8: 8}
+
+
+def tiff_file(order='<', big=False, xmp_packet=CAMERA_XMP, make=b'DJI', extra=()):
+	"""A TIFF or BigTIFF file with 8x6 pixels, two pages and the metadata of a camera.
+
+	The pixels come first and the IFDs last, as most writers lay them out. The second
+	page names another camera, which must not be reported. `extra` are raw entries
+	(tag, format, count, value field) added to the first IFD.
+	"""
+	offset_format, inline = ('Q', 8) if big else ('I', 4)
+	body = bytearray(bytes(8 * 6 * 3))
+	start = 16 if big else 8
+
+	def add_ifd(fields, next_ifd=0):
+		entries = []
+		for tag, fmt, value in fields:
+			count = len(value) // FORMAT_SIZES[fmt]
+			if len(value) > inline:
+				body.extend(bytes(len(body) & 1))
+				value, data = struct.pack(order + offset_format, start + len(body)), value
+				body.extend(data)
+			entries.append((tag, fmt, count, value.ljust(inline, b'\x00')))
+		if next_ifd:
+			entries.extend(extra)
+		body.extend(bytes(len(body) & 1))
+		offset = start + len(body)
+		body.extend(struct.pack(order + ('Q' if big else 'H'), len(entries)))
+		for tag, fmt, count, value in sorted(entries, key=lambda e: e[0]):
+			body.extend(struct.pack(order + 'HH' + offset_format, tag, fmt, count) + value)
+		body.extend(struct.pack(order + offset_format, next_ifd))
+		return offset
+
+	def short(*values):
+		return struct.pack(order + 'H' * len(values), *values)
+
+	def rationals(*values):
+		return struct.pack(order + 'I' * len(values), *values)
+
+	def pointer(offset):
+		return (FMT_IFD8, struct.pack(order + 'Q', offset)) if big else (FMT_LONG, struct.pack(order + 'I', offset))
+
+	image = [(0x0100, FMT_SHORT, short(8)), (0x0101, FMT_SHORT, short(6)), (0x0102, FMT_SHORT, short(8, 8, 8))]
+	page = add_ifd(image + [(0x010f, FMT_ASCII, b'Other camera\x00')])
+	exif = add_ifd([(0x829a, FMT_RATIONAL, rationals(1, 500)), (0x920a, FMT_RATIONAL, rationals(1234, 100)),
+		(0xa405, FMT_SHORT, short(28))])
+	gps = add_ifd([(GPS_LATITUDE_REF, FMT_ASCII, b'N\x00'), (GPS_LATITUDE, FMT_RATIONAL, rationals(12, 1, 34, 1, 567, 10)),
+		(GPS_LONGITUDE_REF, FMT_ASCII, b'W\x00'), (GPS_LONGITUDE, FMT_RATIONAL, rationals(34, 1, 56, 1, 78, 10))])
+	first = add_ifd(image + [(0x010f, FMT_ASCII, make + b'\x00'), (0x0110, FMT_ASCII, b'TEST-1\x00'),
+		(0x0112, FMT_SHORT, short(6))] + ([(0x02bc, FMT_BYTE, xmp_packet)] if xmp_packet else []) +
+		[(EXIF_IFD_POINTER,) + pointer(exif), (GPS_IFD_POINTER,) + pointer(gps)], page)
+	header = b'II' if order == '<' else b'MM'
+	header += struct.pack(order + 'HHHQ', 43, 8, 0, first) if big else struct.pack(order + 'HI', 42, first)
+	return header + bytes(body)
+
+
+def tiff_little_endian():
+	"""The metadata of the first page, with the XMP in tag 700 as BYTEs."""
+	return tiff_file('<')
+
+
+def tiff_big_endian():
+	"""The same file in Motorola byte order."""
+	return tiff_file('>')
+
+
+def bigtiff_little_endian():
+	"""BigTIFF: 64-bit offsets and counts, and values of up to 8 bytes inside the entries."""
+	return tiff_file('<', True)
+
+
+def bigtiff_big_endian():
+	"""The same file in Motorola byte order."""
+	return tiff_file('>', True)
+
+
+def tiff_counts_wrap():
+	"""Counts and offsets whose product or sum wraps around 32 bits.
+
+	0x20000001 RATIONALs take 8 bytes modulo 2^32, and a value at 0xfffffff8 ends at 0.
+	Both must be dropped, along with the MakerNote of 4 GiB, while the rest is read.
+	"""
+	return tiff_file('<', extra=(
+		(0x011a, FMT_RATIONAL, 0x20000001, struct.pack('<I', 8)),
+		(0x011b, FMT_RATIONAL, 1, struct.pack('<I', 0xfffffff8)),
+		(0x927c, FMT_UNDEFINED, 0xffffffff, struct.pack('<I', 8)),
+	))
+
+
+def bigtiff_counts_wrap():
+	"""The same in 64 bits: 2^61 + 1 RATIONALs, and a value ending at 2^64."""
+	return tiff_file('<', True, extra=(
+		(0x011a, FMT_RATIONAL, (1 << 61) + 1, struct.pack('<Q', 16)),
+		(0x011b, FMT_RATIONAL, 2, struct.pack('<Q', (1 << 64) - 16)),
+	))
+
+
+def tiff_ifd_loop():
+	"""A TIFF whose Exif IFD pointer leads back to the first IFD.
+
+	The first IFD is read again as an Exif IFD, whose own pointers are not followed.
+	"""
+	data = tiff_file('<', xmp_packet=None)
+	first = data[4:8]
+	entry_start = data.index(struct.pack('<HHI', EXIF_IFD_POINTER, FMT_LONG, 1))
+	return data[:entry_start + 8] + first + data[entry_start + 12:]
+
+
+def tiff_pointer_width():
+	"""A classic TIFF whose last and only entry is an Exif IFD pointer of format RATIONAL.
+
+	Its value takes 8 bytes, but the entry only has the 4 of an offset; reading the 8 there
+	ends past the entry, the IFD and the file.
+	"""
+	return b'II' + struct.pack('<HI', 42, 8) + ifd([entry(EXIF_IFD_POINTER, FMT_RATIONAL, 1, b'\x08\x00\x00\x00', '<')], '<')
+
+
+def tiff_xmp_attributes():
+	"""XMP with 1100 attributes in one element, a small case of quadratic time.
+
+	tinyxml2 compares each with all the previous ones; with the 1 MB a TIFF can hold, that
+	took half a minute. The packet is refused, and the EXIF is read.
+	"""
+	attributes = ''.join(" a{}=''".format(i) for i in range(1100))
+	packet = CAMERA_XMP.replace(b'<rdf:Description ', b'<rdf:Description' + attributes.encode('ascii') + b' ', 1)
+	return tiff_file('<', xmp_packet=packet)
+
+
+def box(box_type, content, size=None):
+	"""One JPEG XL box; `size` overrides the size field, 1 storing the size in 64 bits."""
+	if size == 1:
+		return struct.pack('>I4sQ', 1, box_type, len(content) + 16) + content
+	return struct.pack('>I4s', len(content) + 8 if size is None else size, box_type) + content
+
+
+def jxl_file(*boxes):
+	"""A JPEG XL container; the image itself is not valid, as it must never be read."""
+	return (box(b'JXL ', b'\r\n\x87\n') + box(b'ftyp', b'jxl \x00\x00\x00\x00jxl ') +
+		box(b'jxlp', b'\x00\x00\x00\x00\xff\x0a') + b''.join(boxes))
+
+
+def exif_box():
+	"""Content of an Exif box: the offset of the TIFF header, 0, and the EXIF block."""
+	return bytes(4) + tiff_file('>', xmp_packet=None)
+
+
+JXL_IMAGE = box(b'jxlp', b'\x80\x00\x00\x01' + b'\xa5' * 32)
+
+
+def jxl_plain():
+	"""Exif and XMP boxes between two parts of the image, the way cjxl orders them."""
+	return jxl_file(box(b'Exif', exif_box()), box(b'xml ', CAMERA_XMP), JXL_IMAGE)
+
+
+def jxl_sizes():
+	"""The two special sizes: XMP with a 64-bit one, and the EXIF box, last, up to the end."""
+	return jxl_file(box(b'jxlp', b'\xa5' * 32, 1), box(b'xml ', CAMERA_XMP, 1), box(b'Exif', exif_box(), 0))
+
+
+def jxl_compressed():
+	"""Brotli-compressed metadata, which the demo has no decoder for and must report.
+
+	The content is one uncompressed Brotli meta-block followed by an empty last one.
+	"""
+	def brob(box_type, content):
+		# WBITS=16 (1 bit), ISLAST=0, MNIBBLES=4 (2 bits), MLEN-1 (16 bits), ISUNCOMPRESSED=1
+		header = (len(content) - 1) << 4 | 1 << 20
+		return box(b'brob', box_type + header.to_bytes(3, 'little') + content + b'\x03')
+	return jxl_file(brob(b'Exif', exif_box()), brob(b'xml ', CAMERA_XMP), JXL_IMAGE)
+
+
+def jxl_codestream():
+	"""A JPEG XL image without a container, which can not hold metadata."""
+	return b'\xff\x0a' + b'\xa5' * 32
+
+
+def jxl_box_wrap():
+	"""A 64-bit box size that wraps the position back to the start of the file.
+
+	The boxes before it are used; following it would loop over them for ever.
+	"""
+	data = jxl_file(box(b'Exif', exif_box()))
+	return data + struct.pack('>I4sQ', 1, b'jxlp', (1 << 64) - len(data)) + box(b'xml ', CAMERA_XMP)
+
+
 SAMPLES = (
 	('poc-rational-oob.jpg', rational_oob),
 	('poc-makernote-oob.jpg', makernote_oob),
@@ -656,13 +858,27 @@ SAMPLES = (
 	('dji-speed-partial-xmp-first.jpg', dji_speed_partial_xmp_first),
 )
 
-# samples that need more than APP1 segments; their builders return the whole file
+# samples that need more than APP1 segments, or are not JPEG; their builders return the whole file
 FILES = (
 	('mpf-preview.jpg', mpf_preview),
 	('mpf-stereo-big-endian.jpg', mpf_stereo_big_endian),
 	('poc-mpf-entry-oob.jpg', mpf_entry_oob),
 	('poc-mpf-offset-wrap.jpg', mpf_offset_wrap),
 	('poc-mpf-entry-partial.jpg', mpf_entry_partial),
+	('tiff-little-endian.tif', tiff_little_endian),
+	('tiff-big-endian.tif', tiff_big_endian),
+	('bigtiff-little-endian.tif', bigtiff_little_endian),
+	('bigtiff-big-endian.tif', bigtiff_big_endian),
+	('poc-tiff-counts-wrap.tif', tiff_counts_wrap),
+	('poc-bigtiff-counts-wrap.tif', bigtiff_counts_wrap),
+	('poc-tiff-ifd-loop.tif', tiff_ifd_loop),
+	('poc-tiff-pointer-width.tif', tiff_pointer_width),
+	('poc-tiff-xmp-attributes.tif', tiff_xmp_attributes),
+	('jxl-plain.jxl', jxl_plain),
+	('jxl-sizes.jxl', jxl_sizes),
+	('jxl-compressed.jxl', jxl_compressed),
+	('jxl-codestream.jxl', jxl_codestream),
+	('poc-jxl-box-wrap.jxl', jxl_box_wrap),
 )
 
 

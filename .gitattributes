@@ -1,0 +1,6 @@
+# The samples are compared byte for byte, and git would otherwise convert the line endings of the
+# baselines, and of any binary sample without a zero byte, where core.autocrlf is set (Windows).
+*.expected text eol=lf
+*.jpg binary
+*.tif binary
+*.jxl binary

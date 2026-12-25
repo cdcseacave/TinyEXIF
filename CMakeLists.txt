@@ -79,6 +79,7 @@ set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -DDEBUG")
 option(BUILD_SHARED_LIBS "build as shared library" ON)
 option(LINK_CRT_STATIC_LIBS "link CRT static library" OFF)
 option(BUILD_DEMO "build demo binary" ON)
+option(BUILD_TESTS "build the TinyEXIFtests program" OFF)
 # Off by default: only meant for local/CI fuzzing, and only buildable with a
 # compiler that supports -fsanitize=fuzzer (Clang). See fuzz/README.md.
 option(BUILD_FUZZER "build the libFuzzer target for EXIFInfo::parseFrom (requires Clang)" OFF)
@@ -122,6 +123,12 @@ if(BUILD_DEMO)
 	add_executable(TinyEXIFdemo main.cpp)
 	set_target_properties(TinyEXIFdemo PROPERTIES MSVC_RUNTIME_LIBRARY "${CMAKE_MSVC_RUNTIME_LIBRARY}")
 	target_link_libraries(TinyEXIFdemo TinyEXIF)
+endif()
+
+if(BUILD_TESTS)
+	add_executable(TinyEXIFtests tests/tests.cpp)
+	set_target_properties(TinyEXIFtests PROPERTIES MSVC_RUNTIME_LIBRARY "${CMAKE_MSVC_RUNTIME_LIBRARY}")
+	target_link_libraries(TinyEXIFtests TinyEXIF)
 endif()
 
 if(BUILD_FUZZER)
