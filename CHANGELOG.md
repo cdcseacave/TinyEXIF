@@ -68,6 +68,10 @@ this project uses [Semantic Versioning](https://semver.org/).
   The other SHORT fields hold a single value and only change in files that state
   three or more for one.
 
+- A JPEG read from an `std::istream` that can not seek, as a pipe, was invalid if
+  it had anything in front of the EXIF, as nearly all have, since skipping it
+  took a seek. It is now skipped by reading it.
+
 ### Security
 - **CPU-exhaustion DoS via the attributes of an XMP element (CWE-407):** TinyXML2
   compares every attribute with all the previous ones of its element. The 64 KB of

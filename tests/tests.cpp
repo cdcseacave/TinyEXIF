@@ -243,17 +243,26 @@ static Bytes EXIFBox(const Bytes& tiff) {
 static Bytes Marker() {
 	return Text(std::string("Exif\0\0", 6));
 }
-static Bytes MakeJPEG(const Bytes& tiff) {
-	Bytes file(2, 0xff);
-	file[1] = 0xd8;
-	file.push_back(0xff);
-	file.push_back(0xe1);
-	Append(file, Number(2+6+tiff.size(), 2, false));
-	Append(file, Marker());
-	Append(file, tiff);
-	file.push_back(0xff);
-	file.push_back(0xd9);
+static Bytes MakeSegment(uint8_t marker, const Bytes& content) {
+	Bytes segment({0xff, marker});
+	Append(segment, Number(2+content.size(), 2, false));
+	Append(segment, content);
+	return segment;
+}
+static Bytes MakeJPEG(const std::vector<Bytes>& segments) {
+	Bytes file({0xff, 0xd8});
+	for (size_t i=0; i<segments.size(); ++i)
+		Append(file, segments[i]);
+	Append(file, {0xff, 0xd9});
 	return file;
+}
+static Bytes EXIFSegment(const Bytes& tiff) {
+	Bytes content(Marker());
+	Append(content, tiff);
+	return MakeSegment(0xe1, content);
+}
+static Bytes MakeJPEG(const Bytes& tiff) {
+	return MakeJPEG(std::vector<Bytes>(1, EXIFSegment(tiff)));
 }
 
 struct File {
@@ -671,6 +680,20 @@ static void TestStreams() {
 		PipeBuffer buffer(files[i].data);
 		std::istream stream(&buffer);
 		CHECK(info.parseFrom(stream) == (files[i].name == "jpeg" ? PARSE_SUCCESS : PARSE_INVALID_JPEG), files[i].name);
+	}
+	// also of one with other segments around the metadata, and cut anywhere
+	const Bytes other(300, 0xa5), xmp(Text(std::string("http://ns.adobe.com/xap/1.0/\0", 29) + g_XMP));
+	const Bytes jpeg(MakeJPEG(std::vector<Bytes>({MakeSegment(0xe0, other), MakeSegment(0xfe, other), EXIFSegment(MakeTIFF(true, false, false)),
+		MakeSegment(0xe2, other), MakeSegment(0xed, other), MakeSegment(0xe1, xmp), MakeSegment(0xdb, other)})));
+	for (size_t length=1; length<=jpeg.size(); ++length) {
+		const Bytes cut(jpeg.begin(), jpeg.begin() + (std::ptrdiff_t)length);
+		EXIFInfo reference;
+		const int ret(reference.parseFrom(cut.data(), (unsigned)cut.size()));
+		PipeBuffer buffer(cut);
+		std::istream stream(&buffer);
+		CHECK(info.parseFrom(stream) == ret && Same(info, reference), "segments " + std::to_string(length));
+		if (length == jpeg.size())
+			CheckCamera(info, true, "segments");
 	}
 	// a file that can not be read any more from some point on
 	for (size_t i=0; i<files.size(); ++i)

@@ -1277,7 +1277,13 @@ int EXIFInfo::parseFrom(std::istream& stream, EXIFDecompressor decompressor, voi
 			return buffer.data();
 		}
 		bool SkipBuffer(unsigned desiredLength) override {
-			return (bool)stream.seekg(desiredLength, std::ios::cur);
+			if (stream.seekg(desiredLength, std::ios::cur))
+				return true;
+			if (stream.bad())
+				return false;
+			// the stream can not seek, e.g. a pipe: read what is skipped
+			stream.clear();
+			return stream.ignore(desiredLength).gcount() == (std::streamsize)desiredLength;
 		}
 	private:
 		std::istream& stream;
