@@ -11,6 +11,53 @@ this project uses [Semantic Versioning](https://semver.org/).
      <version>" form as a transitional fallback, so a tag pushed before the
      rename still works -- but renaming first keeps this file accurate.) -->
 
+## [Unreleased] - 1.3.0
+
+### Added
+- **TIFF and BigTIFF files**, in either byte order: `parseFrom()` reads the
+  first IFD, its Exif and GPS sub-IFDs and its XMP (tag 700) from anywhere in
+  the file, without reading the image. The other pages and the generic SubIFDs
+  are not read.
+- **JPEG XL files**: `parseFrom()` reads the EXIF and XMP boxes of the
+  container. Those compressed with Brotli go through an `EXIFDecompressor`, a
+  function given by the caller, so the library gains no dependency. Without
+  one, `FIELD_ID_CompressedEXIF` and `FIELD_ID_CompressedXMP` tell that they
+  are there, and `parseFrom()` returns the new `PARSE_COMPRESSED_DATA` if there
+  is nothing else. A codestream without a container, which can not hold
+  metadata, returns the new `PARSE_BARE_CODESTREAM`.
+- `EXIFSource`, an interface that reads at any position of a file, with a
+  `parseFrom()` for it. `EXIFStream` only moves forward and remains JPEG only.
+- `parseFromTIFFBlock()` for an EXIF block without the `"Exif\0\0"` in front, and
+  `parseFromEXIFBox()` for the content of an Exif box or item (JPEG XL, HEIF,
+  AVIF).
+- `TinyEXIFtests` (`BUILD_TESTS`), run by CI along with the sample corpus, now
+  on Windows and macOS too. `TestSamples.py` works on Windows.
+
+### Changed
+- `parseFrom()` succeeds on TIFF and JPEG XL files, for which it returned
+  `PARSE_INVALID_JPEG`. A program that also passed it such files now gets their
+  metadata, `Orientation` included: see the README before turning the pixels,
+  as TIFF and JPEG XL decoders may have done it already.
+- **All the `rdf:Description` elements of the XMP are read, in JPEG files too**;
+  only the first one was. exiftool and other tools write one per namespace, so
+  an image edited with them lost most of its XMP fields. A property found in
+  several is taken from the first. `GCamera:MicroVideo` and
+  `GCamera:MotionPhoto` are also recognized when stored as elements rather than
+  attributes, as the same tools do. No sample had a result that changes; for
+  `dji_phantom4_2.jpg` after an edit by exiftool, now a sample of its own:
+
+  | Field | 1.2.1 | 1.3.0 |
+  | --- | --- | --- |
+  | `Calibration.FocalLength` | absent | 3666.67 |
+  | `Calibration.OpticalCenterX`, `OpticalCenterY` | absent | 2736, 1824 |
+  | `GeoLocation.RelativeAltitude` | absent | 61.07 |
+  | `Distortion.DewarpFlag` | absent | 1 |
+  | `GeoLocation.Altitude` | 706.247 (GPS IFD) | 706.25 (XMP) |
+  | `GeoLocation.YawDegree` | -58.79999924 (MakerNote) | -58.8 (XMP) |
+
+The API and the ABI only gain functions, classes and enumerators: programs built
+with 1.2.x work with the 1.3.0 shared library.
+
 ## [1.2.1] - 2026-11-05
 
 ### Fixed

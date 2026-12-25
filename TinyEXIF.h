@@ -1,6 +1,6 @@
 /*
   TinyEXIF.h -- A simple ISO C++ library to parse basic EXIF and XMP
-                information from a JPEG file.
+                information from JPEG, TIFF and JPEG XL files.
 
   Copyright (c) 2015-2025 Seacave
   cdc.seacave@gmail.com
@@ -16,8 +16,8 @@
 #include <vector>
 
 #define TINYEXIF_MAJOR_VERSION 1
-#define TINYEXIF_MINOR_VERSION 2
-#define TINYEXIF_PATCH_VERSION 1
+#define TINYEXIF_MINOR_VERSION 3
+#define TINYEXIF_PATCH_VERSION 0
 
 // TINYEXIF_VERSION_STRING and TINYEXIF_VERSION are derived from the three
 // macros above -- change only MAJOR/MINOR/PATCH above, never these directly.
@@ -57,9 +57,9 @@ namespace TinyEXIF {
 
 enum ErrorCode {
 	PARSE_SUCCESS           = 0, // Parse EXIF and/or XMP was successful
-	PARSE_INVALID_JPEG      = 1, // No JPEG markers found in buffer, possibly invalid JPEG file
+	PARSE_INVALID_JPEG      = 1, // Not a file of a known format (JPEG, TIFF, JPEG XL), or an invalid JPEG file
 	PARSE_UNKNOWN_BYTEALIGN = 2, // Byte alignment specified in EXIF file was unknown (neither Motorola nor Intel)
-	PARSE_ABSENT_DATA       = 3, // No EXIF and/or XMP data found in JPEG file
+	PARSE_ABSENT_DATA       = 3, // No EXIF and/or XMP data found in the file
 	PARSE_CORRUPT_DATA      = 4, // EXIF and/or XMP header was found, but data was corrupted
 	PARSE_COMPRESSED_DATA   = 5, // The only EXIF and/or XMP data found is Brotli-compressed (JPEG XL), and no EXIFDecompressor was given
 	PARSE_BARE_CODESTREAM   = 6, // JPEG XL codestream without a container, which has no place for EXIF and XMP data
@@ -250,7 +250,8 @@ public:
 typedef bool (*EXIFDecompressor)(const uint8_t* data, size_t length, std::vector<uint8_t>& output, size_t maxLength, void* userData);
 
 //
-// Class responsible for storing and parsing EXIF & XMP metadata from a JPEG stream
+// Class responsible for storing and parsing EXIF & XMP metadata from JPEG, TIFF and
+// JPEG XL files
 //
 class TINYEXIF_LIB EXIFInfo {
 public:
@@ -259,18 +260,24 @@ public:
 	EXIFInfo(std::istream& stream); // NB: the stream must have been opened in binary mode
 	EXIFInfo(const uint8_t* data, unsigned length);
 
-	// Parsing function for an entire JPEG image stream.
+	// Parsing function for an entire image file: a JPEG, a TIFF or BigTIFF, of which only
+	// the first IFD with its Exif and GPS sub-IFDs is read, or a JPEG XL; its first bytes
+	// tell which. An EXIFStream can only be a JPEG, and so can an std::istream that is not
+	// seekable. If the file is not a JPEG, the position an std::istream is left at is
+	// unspecified.
 	//
-	// PARAM 'stream': Interface to fetch JPEG image stream.
-	// PARAM 'data': A pointer to a JPEG image.
-	// PARAM 'length': The length of the JPEG image.
+	// PARAM 'stream': Interface to fetch the image file, starting at its current position.
+	// PARAM 'source': Interface to read the image file at any position.
+	// PARAM 'data': A pointer to an image file.
+	// PARAM 'length': The length of the image file.
+	// PARAM 'decompressor': Function decompressing the metadata of JPEG XL files; can be NULL.
+	// PARAM 'userData': Pointer passed to it.
 	// RETURN:  PARSE_SUCCESS (0) on success with 'result' filled out
 	//          error code otherwise, as defined by the PARSE_* macros
 	int parseFrom(EXIFStream& stream);
 	int parseFrom(std::istream& stream); // NB: the stream must have been opened in binary mode
 	int parseFrom(const uint8_t* data, unsigned length);
 	int parseFrom(EXIFSource& source);
-	// Same as above, with the function that decompresses the metadata of JPEG XL files.
 	int parseFrom(std::istream& stream, EXIFDecompressor decompressor, void* userData);
 	int parseFrom(const uint8_t* data, unsigned length, EXIFDecompressor decompressor, void* userData);
 	int parseFrom(EXIFSource& source, EXIFDecompressor decompressor, void* userData);
@@ -356,7 +363,11 @@ public:
 	std::string Make;                   // Camera manufacturer's name
 	std::string Model;                  // Camera model
 	std::string SerialNumber;           // Serial number of the body of the camera
-	uint16_t Orientation;               // Image orientation, start of data corresponds to
+	uint16_t Orientation;               // Image orientation, always as stored in the metadata; whether the pixels still have to be
+									    // turned depends on what decodes them: a JPEG decoder usually leaves it to the caller, many
+									    // TIFF ones apply it themselves, and in a JPEG XL the orientation of the codestream rules:
+									    // its decoder applies that one and this tag must be ignored.
+									    // Start of data corresponds to
 									    // 0: unspecified in EXIF data
 									    // 1: upper left of image
 									    // 3: lower right of image

@@ -1,6 +1,6 @@
 /*
   TinyEXIF.cpp -- A simple ISO C++ library to parse basic EXIF and XMP
-                  information from a JPEG file.
+                  information from JPEG, TIFF and JPEG XL files.
 
   Copyright (c) 2015-2025 Seacave
   cdc.seacave@gmail.com
