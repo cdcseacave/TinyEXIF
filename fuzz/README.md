@@ -54,7 +54,7 @@ photos under `Samples/` and the crafted out-of-bounds regression inputs under `S
 
 ```
 mkdir -p /tmp/tinyexif-corpus
-cp Samples/*.jpg Samples/fuzz/*.jpg /tmp/tinyexif-corpus/
+cp Samples/*.jpg Samples/fuzz/*.jpg Samples/fuzz/*.tif Samples/fuzz/*.jxl /tmp/tinyexif-corpus/
 
 ./build-fuzz/TinyEXIFfuzzer -max_total_time=60 -print_final_stats=1 /tmp/tinyexif-corpus
 ```
@@ -67,6 +67,12 @@ Always bound a run with `-max_total_time=<seconds>` (or `-runs=<N>`); an unbound
 `./TinyEXIFfuzzer /tmp/tinyexif-corpus` runs until it finds a crash or is killed. Crash/OOM/timeout
 artifacts are written to the current directory by default -- pass `-artifact_prefix=<dir>/` to
 put them somewhere deliberate.
+
+## Without Clang
+
+`TinyEXIFtests --mutate COUNT [file...]` (built with `-DBUILD_TESTS=ON`) parses random corruptions
+of the TIFF, BigTIFF and JPEG XL files it generates and of the given ones. It has no coverage
+feedback, but it builds with any compiler, e.g. under AddressSanitizer with MSVC.
 
 ## What it found (2026-08-22 run)
 

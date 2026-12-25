@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Corpus regression runner for TinyEXIF.
 
-Runs the TinyEXIFdemo binary against every .jpg sample under Samples/
+Runs the TinyEXIFdemo binary against every image sample under Samples/
 (recursively) and compares its exit code + output against a checked-in
 baseline (Samples/**/<name>.expected).
 
@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import sys
 
-SAMPLE_EXT = '.jpg'
+SAMPLE_EXTS = ('.jpg', '.tif', '.jxl')
 BASELINE_EXT = '.expected'
 
 # A legitimate sample parses in ~10ms on this machine; 30s gives a huge margin for a slow or
@@ -47,7 +47,7 @@ def find_binary(binary_arg):
 
 
 def find_samples(samples_dir):
-	"""Yield (jpg_path, baseline_path) for every sample under samples_dir, recursively.
+	"""Yield (sample_path, baseline_path) for every sample under samples_dir, recursively.
 
 	Paths are built from `root` (not the top-level samples_dir), so samples in
 	subdirectories resolve correctly.
@@ -56,7 +56,7 @@ def find_samples(samples_dir):
 		dirs.sort()  # deterministic traversal order once there is more than one subdirectory
 		for f in sorted(filenames):
 			base, extension = os.path.splitext(f)
-			if extension.lower() != SAMPLE_EXT:
+			if extension.lower() not in SAMPLE_EXTS:
 				continue
 			fullpath = os.path.join(root, f)
 			baseline_path = os.path.join(root, base + BASELINE_EXT)
@@ -172,7 +172,7 @@ def main(argv):
 
 	samples = list(find_samples(args.samples))
 	if not samples:
-		sys.exit("error: no {} samples found under {}".format(SAMPLE_EXT, args.samples))
+		sys.exit("error: no {} samples found under {}".format('/'.join(SAMPLE_EXTS), args.samples))
 
 	exiftool = shutil.which('exiftool')
 
@@ -243,7 +243,7 @@ def main(argv):
 	for baseline_path in find_orphan_baselines(args.samples, samples):
 		# The corpus shrank: a checked-in baseline has lost its sample. Counted as a
 		# mismatch so the gate fails instead of quietly testing fewer files.
-		print("ORPHAN BASELINE: {} (no matching {} sample)".format(baseline_path, SAMPLE_EXT))
+		print("ORPHAN BASELINE: {} (no matching {} sample)".format(baseline_path, '/'.join(SAMPLE_EXTS)))
 		mismatches += 1
 
 	print("{} samples, {} mismatches".format(len(samples), mismatches))

@@ -1,0 +1,644 @@
+// tests.cpp -- tests of what the demo run by TestSamples.py can not reach: the entry points
+// other than a file stream, the decompression function, and every truncation and thousands
+// of corruptions of each file format. The files are generated in memory.
+//
+//   TinyEXIFtests                             run the tests; exits 1 if any fails
+//   TinyEXIFtests --mutate COUNT [file...]    parse COUNT random corruptions, spread over the
+//                                             generated files and the given ones; meant for a
+//                                             build with sanitizers, which do the checking
+#include "TinyEXIF.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <random>
+#include <sstream>
+#include <streambuf>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace TinyEXIF;
+
+typedef std::vector<uint8_t> Bytes;
+
+static unsigned g_checks(0), g_failures(0);
+static void Check(bool passed, const char* expression, int line, const std::string& what) {
+	++g_checks;
+	if (passed)
+		return;
+	++g_failures;
+	std::printf("FAILED line %d: %s [%s]\n", line, expression, what.c_str());
+}
+#define CHECK(expression, what) Check((expression), #expression, __LINE__, what)
+
+
+//// building files
+
+static void Append(Bytes& data, const Bytes& other) {
+	data.insert(data.end(), other.begin(), other.end());
+}
+static Bytes Text(const std::string& text) {
+	return Bytes(text.begin(), text.end());
+}
+static Bytes Number(uint64_t value, unsigned size, bool intel) {
+	Bytes data(size);
+	for (unsigned i=0; i<size; ++i)
+		data[intel ? i : size-1-i] = (uint8_t)(value >> (8*i));
+	return data;
+}
+
+// Builds a TIFF or BigTIFF file; the values too large for an entry are stored before the
+// IFD that points to them, so that the first IFD comes last, as many writers do it
+class TIFFBuilder {
+public:
+	struct Tag {
+		uint16_t tag, format;
+		uint64_t count;
+		Bytes value;
+	};
+	typedef std::vector<Tag> Tags;
+
+	const bool intel, big;
+	Bytes data;
+
+	TIFFBuilder(bool _intel, bool _big) : intel(_intel), big(_big) {
+		Append(data, Text(intel ? "II" : "MM"));
+		Append(data, Number(big ? 43 : 42, 2, intel));
+		if (big) {
+			Append(data, Number(8, 2, intel));
+			Append(data, Number(0, 2, intel));
+		}
+		Append(data, Number(0, big ? 8 : 4, intel));
+	}
+
+	Tag Ascii(uint16_t tag, const std::string& text) const {
+		Tag result = {tag, 2, text.size()+1, Text(text)};
+		result.value.push_back(0);
+		return result;
+	}
+	Tag Integers(uint16_t tag, uint16_t format, const std::vector<uint64_t>& values) const {
+		const unsigned size(format == 3 ? 2 : format == 4 || format == 13 ? 4 : 8);
+		Tag result = {tag, format, values.size(), Bytes()};
+		for (size_t i=0; i<values.size(); ++i)
+			Append(result.value, Number(values[i], size, intel));
+		return result;
+	}
+	Tag Integer(uint16_t tag, uint16_t format, uint64_t value) const {
+		return Integers(tag, format, std::vector<uint64_t>(1, value));
+	}
+	Tag Rationals(uint16_t tag, const std::vector<uint32_t>& values) const {
+		Tag result = {tag, 5, values.size()/2, Bytes()};
+		for (size_t i=0; i<values.size(); ++i)
+			Append(result.value, Number(values[i], 4, intel));
+		return result;
+	}
+	Tag Raw(uint16_t tag, uint16_t format, const Bytes& value) const {
+		const Tag result = {tag, format, value.size(), value};
+		return result;
+	}
+
+	// Add an IFD and return its offset
+	uint64_t AddIFD(const Tags& tags, uint64_t next = 0) {
+		const unsigned offsetSize(big ? 8 : 4);
+		Bytes entries;
+		for (size_t i=0; i<tags.size(); ++i) {
+			const Tag& tag(tags[i]);
+			Append(entries, Number(tag.tag, 2, intel));
+			Append(entries, Number(tag.format, 2, intel));
+			Append(entries, Number(tag.count, offsetSize, intel));
+			if (tag.value.size() <= offsetSize) {
+				Bytes value(tag.value);
+				value.resize(offsetSize, 0);
+				Append(entries, value);
+			} else {
+				Append(entries, Number(data.size(), offsetSize, intel));
+				Append(data, tag.value);
+			}
+		}
+		const uint64_t offset(data.size());
+		Append(data, Number(tags.size(), big ? 8 : 2, intel));
+		Append(data, entries);
+		Append(data, Number(next, offsetSize, intel));
+		return offset;
+	}
+	const Bytes& Finish(uint64_t firstIFD) {
+		const Bytes offset(Number(firstIFD, big ? 8 : 4, intel));
+		std::copy(offset.begin(), offset.end(), data.begin() + (big ? 8 : 4));
+		return data;
+	}
+};
+
+static std::string XMP(const std::string& descriptions) {
+	return "<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?><x:xmpmeta xmlns:x='adobe:ns:meta/'>"
+		"<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>" + descriptions +
+		"</rdf:RDF></x:xmpmeta><?xpacket end='w'?>";
+}
+// each property in a description of its own, one as an attribute and the others as elements
+static const std::string g_XMP(XMP(
+	"<rdf:Description rdf:about='' xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:format>image/tiff</dc:format></rdf:Description>"
+	"<rdf:Description rdf:about='' xmlns:drone-dji='http://www.dji.com/drone-dji/1.0/' drone-dji:GimbalYawDegree='+12.5'/>"
+	"<rdf:Description rdf:about='' xmlns:drone-dji='http://www.dji.com/drone-dji/1.0/'>"
+		"<drone-dji:CalibratedFocalLength>3456.78</drone-dji:CalibratedFocalLength>"
+		"<drone-dji:AbsoluteAltitude>+234.5</drone-dji:AbsoluteAltitude></rdf:Description>"));
+
+// A camera image: the tags of all three IFDs, two pages, a SubIFD and the XMP
+static Bytes MakeTIFF(bool intel, bool big, bool hasXMP=true) {
+	TIFFBuilder tiff(intel, big);
+	const uint16_t pointer(big ? 18 : 4);
+	// the metadata of the second page and of the SubIFD must not be mistaken for the image's
+	TIFFBuilder::Tags other;
+	other.push_back(tiff.Integer(0x0100, 4, 1));
+	other.push_back(tiff.Ascii(0x010f, "Other camera"));
+	other.push_back(tiff.Integer(0x0112, 3, 3));
+	const uint64_t page(tiff.AddIFD(other)), sub(tiff.AddIFD(other));
+	TIFFBuilder::Tags exif;
+	exif.push_back(tiff.Rationals(0x829a, {1, 500}));
+	exif.push_back(tiff.Rationals(0x920a, {1234, 100}));
+	exif.push_back(tiff.Integer(0xa405, 3, 28));
+	const uint64_t exifIFD(tiff.AddIFD(exif));
+	TIFFBuilder::Tags gps;
+	gps.push_back(tiff.Ascii(1, "N"));
+	gps.push_back(tiff.Rationals(2, {12, 1, 34, 1, 567, 10}));
+	gps.push_back(tiff.Ascii(3, "W"));
+	gps.push_back(tiff.Rationals(4, {34, 1, 56, 1, 78, 10}));
+	gps.push_back(tiff.Rationals(6, {12345, 100}));
+	const uint64_t gpsIFD(tiff.AddIFD(gps));
+	TIFFBuilder::Tags image;
+	image.push_back(tiff.Integer(0x0100, 3, 640));
+	image.push_back(tiff.Integer(0x0101, 4, 480));
+	image.push_back(tiff.Integers(0x0102, 3, {8, 8, 8}));
+	image.push_back(tiff.Ascii(0x010f, "DJI"));
+	image.push_back(tiff.Ascii(0x0110, "TEST-1"));
+	image.push_back(tiff.Integer(0x0112, 3, 6));
+	image.push_back(tiff.Integer(0x014a, pointer, sub));
+	if (hasXMP)
+		image.push_back(tiff.Raw(0x02bc, 1, Text(g_XMP)));
+	image.push_back(tiff.Integer(0x8769, pointer, exifIFD));
+	image.push_back(tiff.Integer(0x8825, pointer, gpsIFD));
+	return tiff.Finish(tiff.AddIFD(image, page));
+}
+
+enum BoxSize { SIZE_32, SIZE_64, SIZE_TO_END };
+static Bytes MakeBox(const std::string& type, const Bytes& content, BoxSize size=SIZE_32) {
+	Bytes box(Number(size == SIZE_32 ? content.size()+8 : size == SIZE_64 ? 1 : 0, 4, false));
+	Append(box, Text(type));
+	if (size == SIZE_64)
+		Append(box, Number(content.size()+16, 8, false));
+	Append(box, content);
+	return box;
+}
+// the test's stand-in for Brotli: the data as is, after a byte telling it apart
+static Bytes MakeBrob(const std::string& type, const Bytes& content) {
+	Bytes data(Text(type));
+	data.push_back(0x5a);
+	Append(data, content);
+	return MakeBox("brob", data);
+}
+static bool Unstore(const uint8_t* data, size_t length, Bytes& output, size_t maxLength, void* userData) {
+	if (userData != NULL)
+		++*static_cast<unsigned*>(userData);
+	if (length == 0 || data[0] != 0x5a || length-1 > maxLength)
+		return false;
+	output.assign(data+1, data+length);
+	return true;
+}
+static bool Overflow(const uint8_t*, size_t, Bytes& output, size_t maxLength, void*) {
+	output.assign(maxLength+1, ' '); // ignores the limit
+	return true;
+}
+
+static Bytes MakeJXL(const std::vector<Bytes>& boxes) {
+	Bytes file(MakeBox("JXL ", Number(0x0d0a870a, 4, false)));
+	Append(file, MakeBox("ftyp", Text(std::string("jxl \0\0\0\0jxl ", 12))));
+	for (size_t i=0; i<boxes.size(); ++i)
+		Append(file, boxes[i]);
+	return file;
+}
+static Bytes EXIFBox(uint32_t offset, const Bytes& prefix, const Bytes& tiff) {
+	Bytes box(Number(offset, 4, false));
+	Append(box, prefix);
+	Append(box, tiff);
+	return box;
+}
+static Bytes EXIFBox(const Bytes& tiff) {
+	return EXIFBox(0, Bytes(), tiff);
+}
+static Bytes Marker() {
+	return Text(std::string("Exif\0\0", 6));
+}
+static Bytes MakeJPEG(const Bytes& tiff) {
+	Bytes file(2, 0xff);
+	file[1] = 0xd8;
+	file.push_back(0xff);
+	file.push_back(0xe1);
+	Append(file, Number(2+6+tiff.size(), 2, false));
+	Append(file, Marker());
+	Append(file, tiff);
+	file.push_back(0xff);
+	file.push_back(0xd9);
+	return file;
+}
+
+struct File {
+	std::string name;
+	Bytes data;
+};
+// One valid file per layout; all but the last two hold the metadata CheckCamera() expects
+static std::vector<File> MakeFiles() {
+	std::vector<File> files;
+	const auto add = [&files](const std::string& name, const Bytes& data) {
+		const File file = {name, data};
+		files.push_back(file);
+	};
+	add("tiff II", MakeTIFF(true, false));
+	add("tiff MM", MakeTIFF(false, false));
+	add("bigtiff II", MakeTIFF(true, true));
+	add("bigtiff MM", MakeTIFF(false, true));
+	const Bytes exif(EXIFBox(MakeTIFF(true, false, false))), xml(Text(g_XMP)), image(64, 0xa5);
+	add("jxl", MakeJXL({MakeBox("jxlp", image), MakeBox("Exif", exif), MakeBox("xml ", xml), MakeBox("jxlp", image)}));
+	add("jxl xml first", MakeJXL({MakeBox("xml ", xml), MakeBox("Exif", exif), MakeBox("jxlc", image, SIZE_TO_END)}));
+	add("jxl last to end", MakeJXL({MakeBox("jxlc", image), MakeBox("xml ", xml), MakeBox("Exif", exif, SIZE_TO_END)}));
+	add("jxl 64-bit sizes", MakeJXL({MakeBox("jxlc", image, SIZE_64), MakeBox("Exif", exif, SIZE_64), MakeBox("xml ", xml, SIZE_64)}));
+	add("jxl other xml", MakeJXL({MakeBox("xml ", Text("<svg/>")), MakeBox("jumb", image), MakeBox("Exif", exif), MakeBox("xml ", xml)}));
+	add("jxl brob", MakeJXL({MakeBox("jxlc", image), MakeBrob("Exif", exif), MakeBrob("xml ", xml)}));
+	add("jpeg", MakeJPEG(MakeTIFF(false, false, false)));
+	add("jxl codestream", Bytes({0xff, 0x0a, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5}));
+	return files;
+}
+
+
+//// reading files
+
+// A source that counts what is read, and can fail after a number of reads
+class TestSource : public EXIFSource {
+public:
+	uint64_t bytes;
+	unsigned reads, maxReads;
+	bool outOfRange;
+	explicit TestSource(const Bytes& _data, unsigned _maxReads=UINT32_MAX)
+		: bytes(0), reads(0), maxReads(_maxReads), outOfRange(false), data(_data) {}
+	uint64_t GetSize() const override {
+		return data.size();
+	}
+	bool Read(uint64_t offset, uint8_t* buf, unsigned length) override {
+		if (offset > data.size() || data.size() - offset < length) {
+			outOfRange = true;
+			return false;
+		}
+		if (++reads > maxReads)
+			return false;
+		bytes += length;
+		std::copy(data.begin() + (std::ptrdiff_t)offset, data.begin() + (std::ptrdiff_t)(offset + length), buf);
+		return true;
+	}
+private:
+	const Bytes& data;
+};
+
+// A stream that can only move forward by reading, like a pipe
+class PipeBuffer : public std::streambuf {
+public:
+	explicit PipeBuffer(const Bytes& _data) : data(_data.begin(), _data.end()) {
+		setg(&data[0], &data[0], &data[0] + data.size());
+	}
+private:
+	std::string data;
+};
+
+static bool Near(double a, double b) {
+	return std::fabs(a - b) < 1e-9;
+}
+static bool Same(const EXIFInfo& a, const EXIFInfo& b) {
+	return a.Fields == b.Fields && a.GetFields() == b.GetFields() && a.Make == b.Make && a.Orientation == b.Orientation &&
+		Near(a.FocalLength, b.FocalLength) && a.GeoLocation.Latitude == b.GeoLocation.Latitude && Near(a.Calibration.FocalLength, b.Calibration.FocalLength);
+}
+
+// Parse a file through every entry that takes one, which must all agree
+static int Parse(const Bytes& data, EXIFInfo& info, const std::string& name, EXIFDecompressor decompressor=Unstore) {
+	const int ret(info.parseFrom(data.data(), (unsigned)data.size(), decompressor, NULL));
+	EXIFInfo other;
+	TestSource source(data);
+	CHECK(other.parseFrom(source, decompressor, NULL) == ret && Same(info, other), name);
+	CHECK(!source.outOfRange, name);
+	std::istringstream stream(std::string(data.begin(), data.end()));
+	const int retStream(other.parseFrom(stream, decompressor, NULL));
+	// (a JPEG cut inside a segment that is skipped is only noticed by the memory readers)
+	const bool isJPEG(data.size() >= 2 && data[0] == 0xff && data[1] == 0xd8);
+	CHECK(isJPEG || (retStream == ret && Same(info, other)), name);
+	return ret;
+}
+
+static void CheckCamera(const EXIFInfo& info, bool hasXMP, const std::string& name) {
+	CHECK(info.Fields == (uint32_t)(hasXMP ? FIELD_ALL : FIELD_EXIF), name);
+	CHECK(info.Make == "DJI" && info.Model == "TEST-1", name);
+	CHECK(info.Orientation == 6, name);
+	CHECK(Near(info.ExposureTime, 0.002) && Near(info.FocalLength, 12.34) && Near(info.LensInfo.FocalLengthIn35mm, 28), name);
+	CHECK(Near(info.GeoLocation.Latitude, 12+34/60.+56.7/3600) && Near(info.GeoLocation.Longitude, -(34+56/60.+7.8/3600)), name);
+	// the XMP is parsed after the EXIF and, as in a JPEG, its altitude wins
+	CHECK(Near(info.GeoLocation.Altitude, hasXMP ? 234.5 : 123.45), name);
+	if (hasXMP)
+		CHECK(Near(info.GeoLocation.YawDegree, 12.5) && Near(info.Calibration.FocalLength, 3456.78), name);
+}
+
+
+//// tests
+
+static void TestFormats(const std::vector<File>& files) {
+	for (size_t i=0; i<files.size(); ++i) {
+		const File& file(files[i]);
+		EXIFInfo info;
+		const int ret(Parse(file.data, info, file.name));
+		if (file.name == "jxl codestream") {
+			CHECK(ret == PARSE_BARE_CODESTREAM && info.Fields == FIELD_NA && info.GetFields().empty(), file.name);
+			continue;
+		}
+		CHECK(ret == PARSE_SUCCESS, file.name);
+		CheckCamera(info, file.name != "jpeg", file.name);
+		if (file.name.find("tiff") != std::string::npos)
+			CHECK(info.ImageWidth == 640 && info.ImageHeight == 480 && info.BitsPerSample == 8, file.name);
+		CHECK(!info.HasField(FIELD_ID_CompressedEXIF) && !info.HasField(FIELD_ID_CompressedXMP), file.name);
+	}
+	// neither too short nor unknown files are taken for one of the formats
+	EXIFInfo info;
+	CHECK(info.parseFrom((const uint8_t*)NULL, 0) == PARSE_INVALID_JPEG, "null");
+	CHECK(Parse(Bytes(), info, "empty") == PARSE_INVALID_JPEG, "empty");
+	CHECK(Parse(Text("II"), info, "short") == PARSE_INVALID_JPEG, "short");
+	CHECK(Parse(Text("MMMMMMMMMMMMMMMM"), info, "text") == PARSE_INVALID_JPEG, "text");
+	// the metadata of the previous file is cleared even if the next one has none
+	Parse(files.front().data, info, "reuse");
+	CHECK(Parse(Text("\x89PNG\r\n"), info, "reuse") == PARSE_INVALID_JPEG && info.Make.empty() && info.Fields == FIELD_NA, "reuse");
+}
+
+static void TestTIFF() {
+	// a thumbnail in the first IFD, as raw formats have: its size is not that of the image
+	TIFFBuilder tiff(true, false);
+	TIFFBuilder::Tags tags;
+	tags.push_back(tiff.Integer(0x00fe, 4, 1));
+	tags.push_back(tiff.Integer(0x0100, 4, 160));
+	tags.push_back(tiff.Integer(0x0101, 4, 120));
+	tags.push_back(tiff.Ascii(0x010f, "Maker"));
+	EXIFInfo info;
+	CHECK(Parse(tiff.Finish(tiff.AddIFD(tags)), info, "thumbnail") == PARSE_SUCCESS, "thumbnail");
+	CHECK(info.Make == "Maker" && !info.HasField(FIELD_ID_ImageWidth) && info.ImageWidth == 0, "thumbnail");
+	// the metadata of a large file is reached without reading the image
+	TIFFBuilder large(false, true);
+	large.data.resize(8*1024*1024, 0);
+	tags.assign(1, large.Ascii(0x010f, "Maker"));
+	tags.push_back(large.Raw(0x0111, 4, Bytes(4*50000)));
+	tags.back().count = 50000;
+	const Bytes& data(large.Finish(large.AddIFD(tags)));
+	TestSource source(data);
+	CHECK(info.parseFrom(source) == PARSE_SUCCESS && info.Make == "Maker" && source.bytes < 1024, "large");
+}
+
+static void TestTIFFLimits() {
+	EXIFInfo info;
+	// thousands of pointers to the same IFD, or to the one holding them, are followed once
+	for (int self=0; self<2; ++self) {
+		TIFFBuilder tiff(true, false);
+		TIFFBuilder::Tags sub;
+		for (uint32_t i=0; i<4096; ++i)
+			sub.push_back(tiff.Integer((uint16_t)(0x9000+i), 4, i));
+		const uint64_t target(self ? tiff.data.size() : tiff.AddIFD(sub));
+		TIFFBuilder::Tags tags;
+		for (uint32_t i=0; i<4096; ++i)
+			tags.push_back(tiff.Integer(i%2 ? 0x8769 : 0x8825, 4, target));
+		const Bytes& data(tiff.Finish(tiff.AddIFD(tags)));
+		TestSource source(data);
+		info.parseFrom(source);
+		CHECK(source.reads < 20 && source.bytes < 200*1024, "repeated pointers");
+	}
+	// more entries than any IFD has, all in the file
+	TIFFBuilder tiff(true, false);
+	TIFFBuilder::Tags tags;
+	for (uint32_t i=0; i<5000; ++i)
+		tags.push_back(tiff.Integer((uint16_t)i, 4, i));
+	CHECK(Parse(tiff.Finish(tiff.AddIFD(tags)), info, "many entries") == PARSE_CORRUPT_DATA, "many entries");
+	// every entry holding the largest value read, all of them the same bytes: the copies are bounded
+	TIFFBuilder copies(true, false);
+	copies.data.resize(8 + 64*1024, 0);
+	const uint64_t position(copies.data.size());
+	Append(copies.data, Number(4096, 2, true));
+	for (uint32_t i=0; i<4096; ++i) {
+		Append(copies.data, Number(0xc000+i, 2, true));
+		Append(copies.data, Number(1, 2, true));
+		Append(copies.data, Number(64*1024, 4, true));
+		Append(copies.data, Number(8, 4, true));
+	}
+	Append(copies.data, Number(0, 4, true));
+	const Bytes& data(copies.Finish(position));
+	TestSource source(data);
+	CHECK(info.parseFrom(source) == PARSE_SUCCESS && source.bytes < 17*1024*1024, "large values");
+}
+
+static void TestBlocks() {
+	const Bytes tiff(MakeTIFF(false, false, false));
+	EXIFInfo info;
+	info.clear();
+	CHECK(info.parseFromTIFFBlock(tiff.data(), (unsigned)tiff.size()) == PARSE_SUCCESS && info.Make == "DJI", "block");
+	CHECK(info.parseFromTIFFBlock(NULL, 0) == PARSE_ABSENT_DATA, "no block");
+	CHECK(info.parseFromTIFFBlock(tiff.data(), 7) == PARSE_CORRUPT_DATA, "short block");
+	const struct {
+		const char* name;
+		Bytes box;
+		int ret;
+	} boxes[] = {
+		{"offset 0", EXIFBox(tiff), PARSE_SUCCESS},
+		{"offset to the header", EXIFBox(6, Marker(), tiff), PARSE_SUCCESS},
+		{"marker not counted", EXIFBox(0, Marker(), tiff), PARSE_SUCCESS},
+		{"padding", EXIFBox(3, Bytes(3, 0), tiff), PARSE_SUCCESS},
+		{"offset past the end", EXIFBox((uint32_t)tiff.size(), Bytes(), tiff), PARSE_CORRUPT_DATA},
+		{"offset wrapping around", EXIFBox(0xffffffff, Bytes(), tiff), PARSE_CORRUPT_DATA},
+		{"offset only", Bytes(4, 0), PARSE_CORRUPT_DATA},
+		{"cut offset", Bytes(3, 0), PARSE_CORRUPT_DATA},
+		{"empty", Bytes(), PARSE_ABSENT_DATA},
+	};
+	for (size_t i=0; i<sizeof(boxes)/sizeof(boxes[0]); ++i) {
+		info.clear();
+		CHECK(info.parseFromEXIFBox(boxes[i].box.data(), (unsigned)boxes[i].box.size()) == boxes[i].ret, boxes[i].name);
+		CHECK((info.Make == "DJI") == (boxes[i].ret == PARSE_SUCCESS), boxes[i].name);
+	}
+}
+
+static void TestCompressed() {
+	const Bytes exif(EXIFBox(MakeTIFF(true, false, false))), xml(Text(g_XMP));
+	const Bytes both(MakeJXL({MakeBrob("Exif", exif), MakeBrob("xml ", xml)}));
+	const Bytes onlyXMP(MakeJXL({MakeBox("Exif", exif), MakeBrob("xml ", xml)}));
+	EXIFInfo info;
+	// no function: reported, never silently dropped
+	CHECK(Parse(both, info, "none", NULL) == PARSE_COMPRESSED_DATA && info.Fields == FIELD_NA, "none");
+	CHECK(info.HasField(FIELD_ID_CompressedEXIF) && info.HasField(FIELD_ID_CompressedXMP), "none");
+	CHECK(Parse(onlyXMP, info, "XMP", NULL) == PARSE_SUCCESS && info.Fields == FIELD_EXIF, "XMP");
+	CHECK(!info.HasField(FIELD_ID_CompressedEXIF) && info.HasField(FIELD_ID_CompressedXMP), "XMP");
+	CHECK(std::string(FieldName(FIELD_ID_CompressedXMP)) == "CompressedXMP", "name");
+	// the user data gets to the function, called once per box
+	unsigned calls(0);
+	CHECK(info.parseFrom(both.data(), (unsigned)both.size(), Unstore, &calls) == PARSE_SUCCESS && calls == 2, "calls");
+	CheckCamera(info, true, "calls");
+	// a function that fails or ignores the limit
+	Bytes corrupt(both);
+	std::replace(corrupt.begin(), corrupt.end(), (uint8_t)0x5a, (uint8_t)0x5b);
+	CHECK(Parse(corrupt, info, "corrupt") == PARSE_CORRUPT_DATA && info.Fields == FIELD_NA, "corrupt");
+	CHECK(Parse(both, info, "overflow", Overflow) == PARSE_CORRUPT_DATA && info.Fields == FIELD_NA, "overflow");
+}
+
+static void TestJXLBoxes() {
+	const Bytes exif(EXIFBox(MakeTIFF(true, false, false)));
+	EXIFInfo info;
+	CHECK(Parse(MakeJXL({MakeBox("jxlc", Bytes(9))}), info, "no metadata") == PARSE_ABSENT_DATA, "no metadata");
+	// what precedes a malformed box is kept, what follows it can not be found
+	Bytes broken(MakeBox("jxlp", Bytes(8)));
+	broken[3] = 7;
+	CHECK(Parse(MakeJXL({MakeBox("Exif", exif), broken}), info, "broken after") == PARSE_SUCCESS, "broken after");
+	CHECK(Parse(MakeJXL({broken, MakeBox("Exif", exif)}), info, "broken before") == PARSE_ABSENT_DATA, "broken before");
+	Bytes wrap(MakeBox("jxlp", Bytes(8), SIZE_64));
+	std::fill(wrap.begin()+8, wrap.begin()+16, (uint8_t)0xff);
+	CHECK(Parse(MakeJXL({wrap, MakeBox("Exif", exif)}), info, "64-bit wrap") == PARSE_ABSENT_DATA, "64-bit wrap");
+	// a flood of empty boxes ends after a while
+	Bytes flood(MakeJXL({}));
+	for (unsigned i=0; i<100000; ++i)
+		Append(flood, MakeBox("free", Bytes()));
+	TestSource source(flood);
+	CHECK(info.parseFrom(source) == PARSE_ABSENT_DATA && source.reads < 70000, "flood");
+	// a metadata box over the size limit is not read
+	Bytes large(MakeJXL({MakeBox("xml ", Bytes(16*1024*1024+1, ' '))}));
+	TestSource largeSource(large);
+	CHECK(info.parseFrom(largeSource) == PARSE_CORRUPT_DATA && largeSource.bytes < 100, "large box");
+}
+
+static void TestStreams() {
+	EXIFInfo info;
+	// a file inside a larger stream starts where the stream is
+	const std::string prefix("some other data");
+	const std::vector<File> files(MakeFiles());
+	for (size_t i=0; i<files.size(); ++i) {
+		std::istringstream stream(prefix + std::string(files[i].data.begin(), files[i].data.end()));
+		stream.seekg((std::streamoff)prefix.size());
+		EXIFInfo reference;
+		const int ret(reference.parseFrom(files[i].data.data(), (unsigned)files[i].data.size(), Unstore, NULL));
+		CHECK(info.parseFrom(stream, Unstore, NULL) == ret && Same(info, reference), files[i].name);
+	}
+	// a stream that can not seek still gives the metadata of a JPEG, and only of a JPEG
+	for (size_t i=0; i<files.size(); ++i) {
+		PipeBuffer buffer(files[i].data);
+		std::istream stream(&buffer);
+		CHECK(info.parseFrom(stream) == (files[i].name == "jpeg" ? PARSE_SUCCESS : PARSE_INVALID_JPEG), files[i].name);
+	}
+	// a file that can not be read any more from some point on
+	for (size_t i=0; i<files.size(); ++i)
+		for (unsigned reads=0; reads<40; ++reads) {
+			TestSource source(files[i].data, reads);
+			const int ret(info.parseFrom(source, Unstore, NULL));
+			CHECK(reads > 0 || ret == PARSE_INVALID_JPEG, files[i].name);
+		}
+}
+
+#ifndef TINYEXIF_NO_XMP_SUPPORT
+static void TestXMPDescriptions() {
+	// the first description that has a property gives it
+	const std::string xmp(XMP(
+		"<rdf:Description rdf:about=''/>"
+		"<rdf:Description rdf:about='DJI Meta Data' xmlns:drone-dji='d' drone-dji:GimbalRollDegree='1'/>"
+		"<rdf:Description rdf:about='' xmlns:drone-dji='d' drone-dji:GimbalRollDegree='2' xmlns:GCamera='g'>"
+			"<GCamera:MotionPhoto>1</GCamera:MotionPhoto></rdf:Description>"
+		"<rdf:Description rdf:about='' xmlns:Container='c' xmlns:Item='i'><Container:Directory><rdf:Seq><rdf:li>"
+			"<Container:Item Item:Mime='video/mp4' Item:Length='77'/></rdf:li></rdf:Seq></Container:Directory></rdf:Description>"));
+	EXIFInfo info;
+	info.clear();
+	CHECK(info.parseFromXMPSegmentXML(xmp.data(), (unsigned)xmp.size()) == PARSE_SUCCESS, "descriptions");
+	CHECK(Near(info.GeoLocation.RollDegree, 1), "descriptions");
+	CHECK(info.MicroVideo.HasMotionPhoto == 1 && info.MicroVideo.MotionPhotoLength == 77, "descriptions");
+}
+#endif // TINYEXIF_NO_XMP_SUPPORT
+
+// Every truncation of every file, and every byte, 4 and 8 bytes of it overwritten with the
+// extreme values an offset, a count or a size can have. Which of them parse depends on the
+// position; that they return, agree and read a bounded amount does not.
+static void TestCorruptions(const std::vector<File>& files) {
+	const uint8_t fills[] = {0x00, 0x01, 0x7f, 0x80, 0xff};
+	const size_t sizes[] = {1, 4, 8};
+	for (size_t i=0; i<files.size(); ++i) {
+		const File& file(files[i]);
+		EXIFInfo info;
+		for (size_t length=0; length<file.data.size(); ++length) {
+			// a copy of the exact size, for the sanitizers to see any read past it
+			const Bytes cut(file.data.begin(), file.data.begin() + (std::ptrdiff_t)length);
+			Parse(cut, info, file.name + " cut");
+		}
+		for (size_t position=0; position<file.data.size(); ++position)
+			for (size_t s=0; s<3; ++s)
+				for (size_t f=0; f<sizeof(fills); ++f) {
+					Bytes corrupt(file.data);
+					for (size_t j=position; j<std::min(position+sizes[s], corrupt.size()); ++j)
+						corrupt[j] = fills[f];
+					TestSource source(corrupt);
+					info.parseFrom(source, Unstore, NULL);
+					CHECK(!source.outOfRange && source.bytes <= 4*corrupt.size(), file.name + " corrupt");
+				}
+	}
+}
+
+static int Mutate(unsigned long count, std::vector<File>& files) {
+	std::mt19937 random(1);
+	unsigned long parsed(0);
+	for (unsigned long i=0; i<count; ++i) {
+		Bytes& data(files[i % files.size()].data);
+		// half of the changes near the start, where the headers are, and the others where
+		// a real file, which is mostly image, has its metadata
+		std::vector<std::pair<size_t, uint8_t> > changes;
+		for (unsigned j=1+random()%8; j-- > 0; ) {
+			const size_t position(random() % std::min<size_t>(data.size(), random()%2 ? 256 : 64*1024));
+			changes.push_back(std::make_pair(position, data[position]));
+			data[position] = random()%3 ? (uint8_t)random() : (uint8_t)0xff;
+		}
+		const size_t length(random()%4 == 0 ? random() % data.size() : data.size());
+		EXIFInfo info;
+		int ret;
+		if (length < 1024*1024) {
+			// a copy of the exact size, for the sanitizers to see any read past it
+			const Bytes exact(data.begin(), data.begin() + (std::ptrdiff_t)length);
+			ret = info.parseFrom(exact.data(), (unsigned)length, Unstore, NULL);
+		} else {
+			ret = info.parseFrom(data.data(), (unsigned)length, Unstore, NULL);
+		}
+		if (ret == PARSE_SUCCESS)
+			++parsed;
+		for (; !changes.empty(); changes.pop_back())
+			data[changes.back().first] = changes.back().second;
+	}
+	std::printf("%lu corruptions of %u files, %lu still parsed\n", count, (unsigned)files.size(), parsed);
+	return 0;
+}
+
+int main(int argc, const char** argv) {
+	std::vector<File> files(MakeFiles());
+	if (argc >= 3 && std::string(argv[1]) == "--mutate") {
+		for (int i=3; i<argc; ++i) {
+			std::ifstream stream(argv[i], std::ios::binary);
+			const File file = {argv[i], Bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>())};
+			if (file.data.empty()) {
+				std::printf("error: can not read '%s'\n", argv[i]);
+				return 1;
+			}
+			files.push_back(file);
+		}
+		return Mutate(std::strtoul(argv[2], NULL, 10), files);
+	}
+	TestFormats(files);
+	TestTIFF();
+	TestTIFFLimits();
+	TestBlocks();
+	TestCompressed();
+	TestJXLBoxes();
+	TestStreams();
+#ifndef TINYEXIF_NO_XMP_SUPPORT
+	TestXMPDescriptions();
+#endif // TINYEXIF_NO_XMP_SUPPORT
+	TestCorruptions(files);
+	std::printf("%u checks, %u failures\n", g_checks, g_failures);
+	return g_failures ? 1 : 0;
+}

@@ -58,8 +58,15 @@ int main(int argc, const char** argv)
 	}
 
 	// parse image EXIF and XMP metadata
-	TinyEXIF::EXIFInfo imageEXIF(stream);
-	if (!imageEXIF.Fields) {
+	TinyEXIF::EXIFInfo imageEXIF;
+	switch (imageEXIF.parseFrom(stream)) {
+	case TinyEXIF::PARSE_SUCCESS:
+		break;
+	case TinyEXIF::PARSE_COMPRESSED_DATA:
+		// reading it takes a Brotli decoder, which the demo does not have; see the README
+		std::cout << "error: the EXIF and XMP metadata is compressed\n";
+		return -3;
+	default:
 		std::cout << "error: no EXIF or XMP metadata\n";
 		return -3;
 	}

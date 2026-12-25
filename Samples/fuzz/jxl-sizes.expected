@@ -1,0 +1,31 @@
+exit_code: 0
+CameraModel DJI - TEST-1
+Orientation 6
+ExposureTime 0.002 s
+FNumber 0
+ExposureProgram 0
+ISOSpeed 0
+ShutterSpeedValue 0
+ApertureValue 0
+BrightnessValue 0
+ExposureBiasValue 0
+SubjectDistance 0
+FocalLength 12.34 mm
+Flash 0
+MeteringMode 0
+LightSource 0
+ProjectionType 0
+Calibration.FocalLength 3456.78 pixels
+LensInfo.FStopMin 0
+LensInfo.FStopMax 0
+LensInfo.FocalLengthMin 0 mm
+LensInfo.FocalLengthMax 0 mm
+LensInfo.DigitalZoomRatio 0
+LensInfo.FocalLengthIn35mm 28
+LensInfo.FocalPlaneXResolution 0
+LensInfo.FocalPlaneYResolution 0
+LensInfo.FocalPlaneResolutionUnit 0
+GeoLocation.Latitude 12.58241667
+GeoLocation.Longitude -34.9355
+GeoLocation.GPSDOP 0
+GeoLocation.GPSDifferential 0
