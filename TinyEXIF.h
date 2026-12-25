@@ -211,6 +211,24 @@ public:
 };
 
 //
+// Interface class responsible for fetching data at any position of a file. EXIFStream
+// only moves forward, which is all a JPEG needs, as its metadata precedes the image;
+// other formats can store it anywhere, commonly after the image.
+//
+class TINYEXIF_LIB EXIFSource {
+public:
+	virtual ~EXIFSource() {}
+
+	// Return the size of the file in bytes.
+	virtual uint64_t GetSize() const = 0;
+
+	// Copy the 'length' bytes that start at 'offset' to 'data';
+	// return false if they can not all be read. It is only called for a range that lies
+	// inside the size reported by GetSize().
+	virtual bool Read(uint64_t offset, uint8_t* data, unsigned length) = 0;
+};
+
+//
 // Class responsible for storing and parsing EXIF & XMP metadata from a JPEG stream
 //
 class TINYEXIF_LIB EXIFInfo {
@@ -230,11 +248,22 @@ public:
 	int parseFrom(EXIFStream& stream);
 	int parseFrom(std::istream& stream); // NB: the stream must have been opened in binary mode
 	int parseFrom(const uint8_t* data, unsigned length);
+	int parseFrom(EXIFSource& source);
 
 	// Parsing function for an EXIF segment. This is used internally by parseFrom()
 	// but can be called for special cases where only the EXIF section is 
 	// available (i.e., a blob starting with the bytes "Exif\0\0").
 	int parseFromEXIFSegment(const uint8_t* buf, unsigned len);
+
+	// Parsing function for an EXIF block without the "Exif\0\0" bytes in front of it, i.e.
+	// a blob starting with the TIFF header ("II" or "MM"), as libraries that extract the
+	// metadata of an image often return it.
+	int parseFromTIFFBlock(const uint8_t* buf, unsigned len);
+
+	// Parsing function for the content of the "Exif" box or item of the ISO base media
+	// file formats (JPEG XL, HEIF, AVIF): the 4-byte big-endian offset of the TIFF header,
+	// counted from the byte after it, followed by the EXIF block.
+	int parseFromEXIFBox(const uint8_t* buf, unsigned len);
 
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 	// Parsing function for an XMP segment. This is used internally by parseFrom()
@@ -257,6 +286,8 @@ public:
 	std::vector<FieldID> GetFields() const;
 
 private:
+	// Parse the EXIF block whose TIFF header starts at the given position of the buffer.
+	int parseTIFF(const uint8_t* buf, unsigned len, unsigned tiff_header_start);
 	// Parse tag as Image IFD; the sub-IFD offsets are 64bit as they are read from
 	// attacker controlled data and must be range checked before being used.
 	void parseIFDImage(EntryParser&, uint64_t&, uint64_t&);

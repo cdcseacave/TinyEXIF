@@ -1227,6 +1227,42 @@ int EXIFInfo::parseFrom(const uint8_t* buf, unsigned len) {
 	return parseFrom(stream);
 }
 
+
+int EXIFInfo::parseFrom(EXIFSource& source) {
+	// Reads a source from its start to its end
+	class EXIFSourceStream : public EXIFStream {
+	public:
+		explicit EXIFSourceStream(EXIFSource& source)
+			: source(source), size(source.GetSize()), position(0) {}
+		bool IsValid() const override {
+			return true;
+		}
+		const uint8_t* GetBuffer(unsigned desiredLength) override {
+			// checked before the allocation, whose size comes from the file
+			if (desiredLength > size - position)
+				return NULL;
+			buffer.resize(desiredLength);
+			if (!source.Read(position, buffer.data(), desiredLength))
+				return NULL;
+			position += desiredLength;
+			return buffer.data();
+		}
+		bool SkipBuffer(unsigned desiredLength) override {
+			if (desiredLength > size - position)
+				return false;
+			position += desiredLength;
+			return true;
+		}
+	private:
+		EXIFSource& source;
+		const uint64_t size;
+		uint64_t position; // never past the size
+		std::vector<uint8_t> buffer;
+	};
+	EXIFSourceStream stream(source);
+	return parseFrom(stream);
+}
+
 //
 // Parse the TIFF header that starts at 'start' in 'buf', as found in the EXIF and the
 // MPF segments; on success, return PARSE_SUCCESS (0) with the byte order the header
@@ -1284,7 +1320,40 @@ int EXIFInfo::parseFromEXIFSegment(const uint8_t* buf, unsigned len) {
 	if (!std::equal(buf, buf+offs, "Exif\0\0"))
 		return PARSE_ABSENT_DATA;
 
-	const unsigned tiff_header_start = offs;
+	return parseTIFF(buf, len, offs);
+}
+
+int EXIFInfo::parseFromTIFFBlock(const uint8_t* buf, unsigned len) {
+	if (!buf || len == 0)
+		return PARSE_ABSENT_DATA;
+	return parseTIFF(buf, len, 0);
+}
+
+int EXIFInfo::parseFromEXIFBox(const uint8_t* buf, unsigned len) {
+	if (!buf || len == 0)
+		return PARSE_ABSENT_DATA;
+	if (len < 4)
+		return PARSE_CORRUPT_DATA;
+	const uint32_t tiff_header_offset = EntryParser::parse32(buf, false);
+	if (tiff_header_offset >= len - 4)
+		return PARSE_CORRUPT_DATA;
+	buf += 4 + tiff_header_offset;
+	len -= 4 + tiff_header_offset;
+	// some writers keep the "Exif\0\0" of a JPEG segment without counting it in the offset
+	const int ret = parseFromEXIFSegment(buf, len);
+	return ret == PARSE_ABSENT_DATA ? parseTIFF(buf, len, 0) : ret;
+}
+
+//
+// Parse an EXIF block, which is a TIFF structure: its header, then the IFDs, at offsets
+// relative to the header.
+//
+// PARAM: 'buf' buffer holding the block
+// PARAM: 'len' length of buffer
+// PARAM: 'tiff_header_start' position of the TIFF header in the buffer
+//
+int EXIFInfo::parseTIFF(const uint8_t* buf, unsigned len, unsigned tiff_header_start) {
+	unsigned offs; // current offset into buffer
 	bool alignIntel;
 	if (const int ret = ParseTIFFHeader(buf, len, tiff_header_start, alignIntel, offs))
 		return ret;
