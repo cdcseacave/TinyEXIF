@@ -157,9 +157,21 @@ static bool DecompressBrotli(const uint8_t* data, size_t length, std::vector<uin
 	info.parseFrom(file, DecompressBrotli, NULL);
 ```
 
+The function is called from inside `parseFrom()`, on the same thread, once for each compressed box
+that is tried. `data` is only valid during the call, and `output`, empty at first, belongs to the
+library. `maxLength` is 16 MiB for EXIF and 1 MiB for XMP; stop there, as a small box can expand to
+gigabytes. An exception it throws reaches the caller of `parseFrom()`, with nothing leaked and the
+object only partly filled. If you parse files in parallel with one function, it must be thread-safe.
+
 Without it, compressed metadata is never dropped silently: `parseFrom()` returns
 `PARSE_COMPRESSED_DATA` if there is no other, and in any case `HasField()` reports
 `FIELD_ID_CompressedEXIF` and `FIELD_ID_CompressedXMP`.
+
+### HEIF and AVIF
+
+These containers are not read: `parseFrom()` returns `PARSE_INVALID_JPEG`. Extract the EXIF and XMP
+items with your decoder, e.g. libheif, and give them to `parseFromEXIFBox()` and
+`parseFromXMPSegmentXML()`; see [Metadata blocks](#metadata-blocks).
 
 ### Orientation
 

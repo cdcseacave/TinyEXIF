@@ -186,7 +186,8 @@ enum FieldID {
 	FIELD_ID_MaxApertureValue,
 	FIELD_ID_MPImages,                  // set if the MPF index listed at least one image
 	// added in 1.3.0; these two do not name a field, but metadata that is in the file and
-	// was not parsed, because it is compressed and no EXIFDecompressor was given
+	// was not parsed, because it is compressed and no EXIFDecompressor was given; the content
+	// of a compressed XMP box is not known, but in a JPEG XL it is XMP by definition
 	FIELD_ID_CompressedEXIF,
 	FIELD_ID_CompressedXMP,
 	FIELD_ID_COUNT                      // number of known fields; not a field itself
@@ -239,11 +240,20 @@ public:
 // Function decompressing the metadata JPEG XL files can store Brotli-compressed, given by
 // the caller so that this library does not depend on a Brotli decoder.
 //
-// PARAM 'data': the compressed data, a complete Brotli stream.
+// It is called from inside parseFrom(), on the thread of its caller, once for each compressed
+// box that is tried. The library has no state of its own, so files can be parsed in parallel,
+// each with its own EXIFInfo; a function given to several must then be safe to call from them
+// all at once, 'userData' included.
+// An exception it throws is not caught: it leaves parseFrom() without leaking anything, and the
+// EXIFInfo with a part of the metadata; call clear() or parseFrom() before using it again.
+//
+// PARAM 'data': the compressed data, a complete Brotli stream; only valid during the call.
 // PARAM 'length': the length of the compressed data.
-// PARAM 'output': receives the decompressed data; empty on entry.
-// PARAM 'maxLength': the most bytes to output; a small stream can expand to gigabytes, so
-//                    stop and return false as soon as there are more.
+// PARAM 'output': receives the decompressed data; empty on entry. It belongs to the library,
+//                 so no reference to it may be kept; it is ignored if the function fails.
+// PARAM 'maxLength': the most bytes to output, 16 MiB for EXIF and 1 MiB for XMP; a small
+//                    stream can expand to gigabytes, so stop and return false as soon as there
+//                    are more. A larger output is refused.
 // PARAM 'userData': the pointer given to parseFrom().
 // RETURN:  true if the whole stream was decompressed
 //
@@ -262,7 +272,8 @@ public:
 
 	// Parsing function for an entire image file: a JPEG, a TIFF or BigTIFF, of which only
 	// the first IFD with its Exif and GPS sub-IFDs is read, or a JPEG XL; its first bytes
-	// tell which. An EXIFStream can only be a JPEG, and so can an std::istream that is not
+	// tell which. HEIF and AVIF files are not read: extract their items and give them to
+	// parseFromEXIFBox() and parseFromXMPSegmentXML(). An EXIFStream can only be a JPEG, and so can an std::istream that is not
 	// seekable. If the file is not a JPEG, the position an std::istream is left at is
 	// unspecified.
 	//
