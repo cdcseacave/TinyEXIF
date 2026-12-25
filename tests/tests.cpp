@@ -100,8 +100,8 @@ public:
 	}
 
 	Tag Ascii(uint16_t tag, const std::string& text) const {
-		Tag result = {tag, 2, text.size()+1, Text(text)};
-		result.value.push_back(0);
+		// the text with its terminator
+		const Tag result = {tag, 2, text.size()+1, Bytes(text.c_str(), text.c_str()+text.size()+1)};
 		return result;
 	}
 	Tag Integers(uint16_t tag, uint16_t format, const std::vector<uint64_t>& values) const {
