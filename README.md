@@ -116,6 +116,9 @@ carry a value for the same field, the segment parsed last wins, with two excepti
 in a missing value: the XMP `tiff:` fields, and the DJI flight speed from XMP, which the binary
 MakerNote overrides.
 
+In every format, all the `rdf:Description` elements of an XMP packet are read. A property found in
+several is taken from the first where its value is valid.
+
 ### TIFF
 
 In a TIFF the EXIF tags are those of the file itself. The first IFD is read, with its Exif and GPS

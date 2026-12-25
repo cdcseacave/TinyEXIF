@@ -617,6 +617,29 @@ static void TestXMPDescriptions() {
 	CHECK(info.MicroVideo.HasMotionPhoto == 1 && info.MicroVideo.MotionPhotoLength == 77, "descriptions");
 }
 
+static void TestXMPMalformed() {
+	// a value that can not be used does not hide a valid one in a later description
+	const std::string about("<rdf:Description rdf:about='DJI Meta Data' ");
+	EXIFInfo info;
+	const char* const malformed[] = {"x", "", "1/0", "1e999", "nan", "1/2/3"};
+	for (size_t i=0; i<sizeof(malformed)/sizeof(malformed[0]); ++i) {
+		info.clear();
+		const std::string xmp(XMP(about + "drone-dji:GimbalRollDegree='" + malformed[i] + "'/>" + about + "drone-dji:GimbalRollDegree='2'/>" + about + "drone-dji:GimbalRollDegree='3'/>"));
+		CHECK(info.parseFromXMPSegmentXML(xmp.data(), (unsigned)xmp.size()) == PARSE_SUCCESS && Near(info.GeoLocation.RollDegree, 2), malformed[i]);
+	}
+	const std::string xmp(XMP(
+		about + "tiff:Orientation='65537' tiff:ImageWidth='-1' tiff:ImageLength='8x' drone-dji:DewarpData='d;1,2,3,4,5,6,7,8'/>" +
+		about + "tiff:Orientation='6' tiff:ImageWidth='16' tiff:ImageLength='8' drone-dji:DewarpData='d;1,2,3,4,5,6,7,8,9'/>"));
+	info.clear();
+	CHECK(info.parseFromXMPSegmentXML(xmp.data(), (unsigned)xmp.size()) == PARSE_SUCCESS, "malformed");
+	CHECK(info.Orientation == 6 && info.ImageWidth == 16 && info.ImageHeight == 8, "malformed");
+	CHECK(Near(info.Distortion.K1, 5) && Near(info.Distortion.K3, 9), "malformed");
+	// and leaves the field absent if it is the only one
+	const std::string alone(XMP(about + "drone-dji:GimbalRollDegree='x'/>"));
+	info.clear();
+	CHECK(info.parseFromXMPSegmentXML(alone.data(), (unsigned)alone.size()) == PARSE_SUCCESS && !info.HasField(FIELD_ID_GeoLocation_RollDegree), "alone");
+}
+
 static int ParseXML(EXIFInfo& info, const std::string& xmp) {
 	info.clear();
 	return info.parseFromXMPSegmentXML(xmp.data(), (unsigned)xmp.size());
@@ -803,6 +826,7 @@ int main(int argc, const char** argv) {
 	TestStreams();
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 	TestXMPDescriptions();
+	TestXMPMalformed();
 	TestXMPLimits();
 #endif // TINYEXIF_NO_XMP_SUPPORT
 	TestCorruptions(files);

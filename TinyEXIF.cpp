@@ -1976,6 +1976,197 @@ int EXIFInfo::parseFromMPFSegment(const uint8_t* buf, unsigned len, uint64_t off
 
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 
+// Helpers of parseFromXMPSegmentXML().
+// The properties can be split among several rdf:Description elements, usually one per
+// namespace, as exiftool and the Adobe toolkit write them; they all describe the same
+// image, so they are searched in order as if they were one, and a value that is malformed
+// or out of range does not hide a valid one in a later description.
+namespace {
+struct ParseXMP {
+	// the rdf:Description that follows the given one, NULL if it is the last;
+	// an element of any other name stands alone
+	static const tinyxml2::XMLElement* Next(const tinyxml2::XMLElement* document) {
+		return 0 == strcmp(document->Name(), "rdf:Description") ? document->NextSiblingElement("rdf:Description") : NULL;
+	}
+	// find the text of a property in a single description, stored either as an attribute or
+	// as a child element; NULL if there is none
+	static const char* Text(const tinyxml2::XMLElement* document, const char* name) {
+		const char* const szAttribute(document->Attribute(name));
+		if (szAttribute != NULL)
+			return szAttribute;
+		const tinyxml2::XMLElement* const element(document->FirstChildElement(name));
+		return element != NULL ? element->GetText() : NULL;
+	}
+	// true if any of the descriptions has the property
+	static bool Has(const tinyxml2::XMLElement* document, const char* name) {
+		for (; document != NULL; document = Next(document))
+			if (Text(document, name) != NULL)
+				return true;
+		return false;
+	}
+	// fetch a property from the first description where its text can be parsed;
+	// leaves 'value' untouched if there is none
+	template <typename T>
+	static bool Value(const tinyxml2::XMLElement* document, const char* name, T& value) {
+		for (; document != NULL; document = Next(document)) {
+			const char* const szText(Text(document, name));
+			if (szText != NULL && Parse(szText, value))
+				return true;
+		}
+		return false;
+	}
+	// true if any of the descriptions is about the given subject
+	static bool IsAbout(const tinyxml2::XMLElement* document, const char* subject) {
+		for (; document != NULL; document = Next(document)) {
+			const char* const szAbout(document->Attribute("rdf:about"));
+			if (szAbout != NULL && 0 == strcasecmp(szAbout, subject))
+				return true;
+		}
+		return false;
+	}
+	// parse a number, or a rational one stored as string fraction;
+	// only a finite result is stored: a zero denominator divides to inf or NaN
+	static bool Parse(const char* szText, double& value) {
+		const char* const szSlash(strchr(szText, '/'));
+		if (szSlash == NULL)
+			return Tools::strToDouble(szText, value);
+		double numerator(0), denominator(0);
+		return Tools::strToDouble(std::string(szText, szSlash).c_str(), numerator) &&
+			Tools::strToDouble(szSlash + 1, denominator) &&
+			AssignFinite(value, numerator/denominator);
+	}
+	// same as previous function but with unsigned int results;
+	// values too large for uint32_t (a video item longer than 4GiB, for example) saturate
+	// at UINT32_MAX instead of silently wrapping, and text that is not one whole number,
+	// with no digits at all or with other text after them, is reported as absent instead
+	// of as a zero or as the digits alone; strtoull, not strtoul, is used so the range
+	// check is meaningful where unsigned long is only 32 bits wide.
+	// note UINT32_MAX doubles as the "absent" sentinel of seven fields fed from here -
+	// Distortion.DewarpFlag and the six GPano pixel counts - so for those a saturated
+	// value reads back as absent through their hasXxx(); fail-safe, but not distinguishable.
+	//
+	// The double overload above has the same collision with its own sentinel: strtod
+	// parses "1.7976931348623157e308" to exactly DBL_MAX, which clear() uses to mean
+	// absent, so an XMP file carrying that literal sets the field and still reads back
+	// as absent through hasAltitude(), hasRelativeAltitude(), hasOrientation() (Roll,
+	// Pitch and Yaw), hasPosePitchDegrees(), hasPoseRollDegrees() and
+	// hasPoseHeadingDegrees() - every DBL_MAX-sentinelled accessor this path can feed;
+	// hasLatLon() and hasSpeed() also use DBL_MAX but are fed from EXIF rationals and
+	// floats, neither of which can produce it. HasField()/GetFields() report it present,
+	// so the two presence APIs disagree on this one input. The sentinels are part of
+	// the public contract of those accessors and cannot be changed without breaking
+	// every existing caller, so this is documented rather than fixed; HasField() is
+	// the accurate answer where the two differ. Both collisions need a value at the
+	// very edge of the type to trigger and both fail towards "absent".
+	static bool Parse(const char* szText, uint32_t& value) {
+		// strtoull negates a negative input rather than rejecting it, so "-1" would
+		// come back as ULLONG_MAX and saturate onto the UINT32_MAX absence sentinel;
+		// a pixel count or a flag is never negative, so reject the sign outright
+		const char* szValue(szText);
+		while (isspace((unsigned char)*szValue))
+			++szValue;
+		if (*szValue == '-')
+			return false;
+		char* szEnd(NULL);
+		errno = 0;
+		// base 10, not 0: these are decimal XMP integers, not C literals, so neither
+		// a 0x prefix nor a leading zero should change how they are read
+		const unsigned long long ullValue(strtoull(szValue, &szEnd, 10));
+		if (!Tools::isWholeNumber(szValue, szEnd))
+			return false;
+		value = (errno == ERANGE || ullValue > UINT32_MAX ? UINT32_MAX : (uint32_t)ullValue);
+		return true;
+	}
+	// same as previous function but for the 16bit fields, for which a value too large is out
+	// of range rather than truncated or saturated
+	static bool Parse(const char* szText, uint16_t& value) {
+		uint32_t value32(0);
+		if (!Parse(szText, value32) || value32 > UINT16_MAX)
+			return false;
+		value = (uint16_t)value32;
+		return true;
+	}
+	static bool Parse(const char* szText, std::string& value) {
+		value = szText;
+		return true;
+	}
+	// the DewarpData string has the following format:
+	// date;Fx,Fy,Cx,Cy,K1,K2,P1,P2,K3
+	// , where Fx, Fy are focal lengths in pixels, Cx, Cy are optical center offsets from the image center in pixels;
+	// one malformed item invalidates the whole list, so that the distortion fields stay
+	// absent instead of half populated
+	static bool Parse(const char* szText, std::vector<double>& params) {
+		const char* const szParams(strchr(szText, ';'));
+		if (szParams == NULL)
+			return false;
+		std::vector<double> values;
+		std::stringstream ss(szParams + 1);
+		std::string item;
+		while (std::getline(ss, item, ',')) {
+			// strtod, not std::stod: this is attacker controlled XMP text and
+			// std::stod throws on a non-numeric or an out-of-range item, an exception
+			// nothing between here and parseFrom() catches - it would abort the
+			// process instead of returning one of the documented error codes
+			double value(0);
+			if (values.size() == 9 || !Tools::strToDouble(item.c_str(), value))
+				return false;
+			values.push_back(value);
+		}
+		if (values.size() != 9)
+			return false;
+		params.swap(values);
+		return true;
+	}
+	// true if the given mime type names a video; mime types are case insensitive
+	static bool IsVideoMime(const std::string& mime) {
+		std::string lower(mime);
+		for (std::string::iterator it=lower.begin(); it!=lower.end(); ++it)
+			*it = (char)tolower((unsigned char)*it);
+		return lower.compare(0, 6, "video/") == 0;
+	}
+	// fetch the mime type and the byte length of the first video item listed in the
+	// GCamera:MotionPhoto container directory:
+	//  Container:Directory / rdf:Seq / rdf:li / Container:Item[Item:Mime, Item:Length]
+	// some writers spell the container namespace "GContainer" and fold the item
+	// namespace into the attribute name, so both spellings are tried;
+	// this is XMP from an untrusted file, so every step of the walk may be missing;
+	// 'hasLength' reports whether the item carried a length, which the caller needs
+	// as this can not mark the field itself
+	static bool VideoItem(const tinyxml2::XMLElement* document, std::string& mime, uint32_t& length, bool& hasLength) {
+		const char* const szDirectories[2] = {"Container:Directory", "GContainer:Directory"};
+		const char* const szItems[2] = {"Container:Item", "GContainer:Item"};
+		for (unsigned i=0; i<2; ++i) {
+			const tinyxml2::XMLElement* directory(NULL);
+			for (const tinyxml2::XMLElement* description(document); directory == NULL && description != NULL; description = Next(description))
+				directory = description->FirstChildElement(szDirectories[i]);
+			if (directory == NULL)
+				continue;
+			const tinyxml2::XMLElement* const seq(directory->FirstChildElement("rdf:Seq"));
+			if (seq == NULL)
+				continue;
+			for (const tinyxml2::XMLElement* li(seq->FirstChildElement("rdf:li")); li != NULL; li=li->NextSiblingElement("rdf:li")) {
+				const tinyxml2::XMLElement* const item(li->FirstChildElement(szItems[i]));
+				if (item == NULL)
+					continue;
+				std::string itemMime;
+				if (!Value(item, "Item:Mime", itemMime) &&
+					!Value(item, "GContainer:ItemMime", itemMime))
+					continue;
+				if (!IsVideoMime(itemMime))
+					continue;
+				mime = itemMime;
+				// a container item may legitimately omit its length
+				hasLength =
+					Value(item, "Item:Length", length) ||
+					Value(item, "GContainer:ItemLength", length);
+				return true;
+			}
+		}
+		return false;
+	}
+};
+} // namespace
+
 //
 // Main parsing function for a XMP segment.
 // Do a sanity check by looking for bytes "http://ns.adobe.com/xap/1.0/\0".
@@ -2012,165 +2203,14 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 		(document=document->FirstChildElement("rdf:Description")) == NULL)
 		return PARSE_ABSENT_DATA;
 
-	// The properties can be split among several rdf:Description elements, usually one per
-	// namespace, as exiftool and the Adobe toolkit write them; they all describe the same
-	// image, so they are searched in order as if they were one.
-	struct ParseXMP	{
-		// the rdf:Description that follows the given one, NULL if it is the last;
-		// an element of any other name stands alone
-		static const tinyxml2::XMLElement* Next(const tinyxml2::XMLElement* document) {
-			return 0 == strcmp(document->Name(), "rdf:Description") ? document->NextSiblingElement("rdf:Description") : NULL;
-		}
-		// find the text of a property, stored either as an attribute or as a child element;
-		// NULL if there is none
-		static const char* Text(const tinyxml2::XMLElement* document, const char* name) {
-			for (; document != NULL; document = Next(document)) {
-				const char* const szAttribute(document->Attribute(name));
-				if (szAttribute != NULL)
-					return szAttribute;
-				const tinyxml2::XMLElement* const element(document->FirstChildElement(name));
-				if (element != NULL && element->GetText() != NULL)
-					return element->GetText();
-			}
-			return NULL;
-		}
-		// true if any of the descriptions is about the given subject
-		static bool IsAbout(const tinyxml2::XMLElement* document, const char* subject) {
-			for (; document != NULL; document = Next(document)) {
-				const char* const szAbout(document->Attribute("rdf:about"));
-				if (szAbout != NULL && 0 == strcasecmp(szAbout, subject))
-					return true;
-			}
-			return false;
-		}
-		// fetch the value both from the attribute and child element
-		// and parse if needed rational numbers stored as string fraction;
-		// only a finite result is stored: a zero denominator divides to inf or NaN
-		static bool Value(const tinyxml2::XMLElement* document, const char* name, double& value) {
-			const char* const szAttribute(Text(document, name));
-			if (szAttribute == NULL)
-				return false;
-			const char* const szSlash(strchr(szAttribute, '/'));
-			if (szSlash == NULL)
-				return Tools::strToDouble(szAttribute, value);
-			double numerator(0), denominator(0);
-			return Tools::strToDouble(std::string(szAttribute, szSlash).c_str(), numerator) &&
-				Tools::strToDouble(szSlash + 1, denominator) &&
-				AssignFinite(value, numerator/denominator);
-		}
-		// same as previous function but with unsigned int results;
-		// values too large for uint32_t (a video item longer than 4GiB, for example) saturate
-		// at UINT32_MAX instead of silently wrapping, and text that is not one whole number,
-		// with no digits at all or with other text after them, is reported as absent instead
-		// of as a zero or as the digits alone; strtoull, not strtoul, is used so the range
-		// check is meaningful where unsigned long is only 32 bits wide.
-		// note UINT32_MAX doubles as the "absent" sentinel of seven fields fed from here -
-		// Distortion.DewarpFlag and the six GPano pixel counts - so for those a saturated
-		// value reads back as absent through their hasXxx(); fail-safe, but not distinguishable.
-		//
-		// The double overload above has the same collision with its own sentinel: strtod
-		// parses "1.7976931348623157e308" to exactly DBL_MAX, which clear() uses to mean
-		// absent, so an XMP file carrying that literal sets the field and still reads back
-		// as absent through hasAltitude(), hasRelativeAltitude(), hasOrientation() (Roll,
-		// Pitch and Yaw), hasPosePitchDegrees(), hasPoseRollDegrees() and
-		// hasPoseHeadingDegrees() - every DBL_MAX-sentinelled accessor this path can feed;
-		// hasLatLon() and hasSpeed() also use DBL_MAX but are fed from EXIF rationals and
-		// floats, neither of which can produce it. HasField()/GetFields() report it present,
-		// so the two presence APIs disagree on this one input. The sentinels are part of
-		// the public contract of those accessors and cannot be changed without breaking
-		// every existing caller, so this is documented rather than fixed; HasField() is
-		// the accurate answer where the two differ. Both collisions need a value at the
-		// very edge of the type to trigger and both fail towards "absent".
-		static bool Value(const tinyxml2::XMLElement* document, const char* name, uint32_t& value) {
-			const char* const szAttribute(Text(document, name));
-			if (szAttribute == NULL)
-				return false;
-			// strtoull negates a negative input rather than rejecting it, so "-1" would
-			// come back as ULLONG_MAX and saturate onto the UINT32_MAX absence sentinel;
-			// a pixel count or a flag is never negative, so reject the sign outright
-			const char* szValue(szAttribute);
-			while (isspace((unsigned char)*szValue))
-				++szValue;
-			if (*szValue == '-')
-				return false;
-			char* szEnd(NULL);
-			errno = 0;
-			// base 10, not 0: these are decimal XMP integers, not C literals, so neither
-			// a 0x prefix nor a leading zero should change how they are read
-			const unsigned long long ullValue(strtoull(szValue, &szEnd, 10));
-			if (!Tools::isWholeNumber(szValue, szEnd))
-				return false;
-			value = (errno == ERANGE || ullValue > UINT32_MAX ? UINT32_MAX : (uint32_t)ullValue);
-			return true;
-		}
-		// same as previous function but with std::string
-		static bool Value(const tinyxml2::XMLElement* document, const char* name, std::string& value) {
-			const char* const szAttribute(Text(document, name));
-			if (szAttribute == NULL)
-				return false;
-			value = std::string(szAttribute);
-			return true;
-		}
-		// true if the given mime type names a video; mime types are case insensitive
-		static bool IsVideoMime(const std::string& mime) {
-			std::string lower(mime);
-			for (std::string::iterator it=lower.begin(); it!=lower.end(); ++it)
-				*it = (char)tolower((unsigned char)*it);
-			return lower.compare(0, 6, "video/") == 0;
-		}
-		// fetch the mime type and the byte length of the first video item listed in the
-		// GCamera:MotionPhoto container directory:
-		//  Container:Directory / rdf:Seq / rdf:li / Container:Item[Item:Mime, Item:Length]
-		// some writers spell the container namespace "GContainer" and fold the item
-		// namespace into the attribute name, so both spellings are tried;
-		// this is XMP from an untrusted file, so every step of the walk may be missing;
-		// 'hasLength' reports whether the item carried a length, which the caller needs
-		// as this being a static of a local struct keeps it from marking the field itself
-		static bool VideoItem(const tinyxml2::XMLElement* document, std::string& mime, uint32_t& length, bool& hasLength) {
-			const char* const szDirectories[2] = {"Container:Directory", "GContainer:Directory"};
-			const char* const szItems[2] = {"Container:Item", "GContainer:Item"};
-			for (unsigned i=0; i<2; ++i) {
-				const tinyxml2::XMLElement* directory(NULL);
-				for (const tinyxml2::XMLElement* description(document); directory == NULL && description != NULL; description = Next(description))
-					directory = description->FirstChildElement(szDirectories[i]);
-				if (directory == NULL)
-					continue;
-				const tinyxml2::XMLElement* const seq(directory->FirstChildElement("rdf:Seq"));
-				if (seq == NULL)
-					continue;
-				for (const tinyxml2::XMLElement* li(seq->FirstChildElement("rdf:li")); li != NULL; li=li->NextSiblingElement("rdf:li")) {
-					const tinyxml2::XMLElement* const item(li->FirstChildElement(szItems[i]));
-					if (item == NULL)
-						continue;
-					std::string itemMime;
-					if (!Value(item, "Item:Mime", itemMime) &&
-						!Value(item, "GContainer:ItemMime", itemMime))
-						continue;
-					if (!IsVideoMime(itemMime))
-						continue;
-					mime = itemMime;
-					// a container item may legitimately omit its length
-					hasLength =
-						Value(item, "Item:Length", length) ||
-						Value(item, "GContainer:ItemLength", length);
-					return true;
-				}
-			}
-			return false;
-		}
-	};
-
 	// Try parsing the XMP content for tiff details.
 	// these fill the same fields as their EXIF counterparts, so either source
 	// finding one counts as present; they are all read by ParseXMP, like every other
 	// XMP number: tinyxml2's QueryDoubleAttribute would cut the XMP rationals of the
 	// resolutions ("300/1") at the slash, and its QueryUnsignedAttribute accepts text
-	// after the digits and wraps a negative value around; a value too large for the
-	// 16bit fields is out of range rather than truncated
-	uint32_t orientation(0), resolutionUnit(0);
-	if (Orientation == 0 &&
-		SetFieldIf(FIELD_ID_Orientation, ParseXMP::Value(document, "tiff:Orientation", orientation) && orientation <= UINT16_MAX))
-		Orientation = (uint16_t)orientation;
+	// after the digits and wraps a negative value around
+	if (Orientation == 0)
+		SetFieldIf(FIELD_ID_Orientation, ParseXMP::Value(document, "tiff:Orientation", Orientation));
 	if (ImageWidth == 0 && ImageHeight == 0) {
 		SetFieldIf(FIELD_ID_ImageWidth, ParseXMP::Value(document, "tiff:ImageWidth", ImageWidth));
 		if (!SetFieldIf(FIELD_ID_ImageHeight, ParseXMP::Value(document, "tiff:ImageHeight", ImageHeight)))
@@ -2179,8 +2219,7 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 	if (XResolution == 0 && YResolution == 0 && ResolutionUnit == 0) {
 		SetFieldIf(FIELD_ID_XResolution, ParseXMP::Value(document, "tiff:XResolution", XResolution));
 		SetFieldIf(FIELD_ID_YResolution, ParseXMP::Value(document, "tiff:YResolution", YResolution));
-		if (SetFieldIf(FIELD_ID_ResolutionUnit, ParseXMP::Value(document, "tiff:ResolutionUnit", resolutionUnit) && resolutionUnit <= UINT16_MAX))
-			ResolutionUnit = (uint16_t)resolutionUnit;
+		SetFieldIf(FIELD_ID_ResolutionUnit, ParseXMP::Value(document, "tiff:ResolutionUnit", ResolutionUnit));
 	}
 
 	// Try parsing the XMP content for supported maker's info.
@@ -2205,34 +2244,10 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 			SetFieldIf(FIELD_ID_GeoLocation_SpeedY, ParseXMP::Value(document, "drone-dji:FlightYSpeed", GeoLocation.SpeedY));
 		if (!HasField(FIELD_ID_GeoLocation_SpeedZ))
 			SetFieldIf(FIELD_ID_GeoLocation_SpeedZ, ParseXMP::Value(document, "drone-dji:FlightZSpeed", GeoLocation.SpeedZ));
-		std::string dewarpData;
 		SetFieldIf(FIELD_ID_Distortion_DewarpFlag, ParseXMP::Value(document, "drone-dji:DewarpFlag", Distortion.DewarpFlag));
-		// DewarpData lands in a local: the fields it feeds are marked below, where they are written
-		ParseXMP::Value(document, "drone-dji:DewarpData", dewarpData);
+		// DewarpData lands in a local: the fields it feeds are marked where they are written
 		std::vector<double> distortionParams;
-		size_t pos = dewarpData.find(';');
-		if (pos != std::string::npos) {
-			std::stringstream ss(dewarpData.substr(pos + 1));
-			std::string item;
-			while (std::getline(ss, item, ',')) {
-				// strtod, not std::stod: dewarpData is attacker controlled XMP text and
-				// std::stod throws on a non-numeric or an out-of-range item, an exception
-				// nothing between here and parseFrom() catches - it would abort the
-				// process instead of returning one of the documented error codes
-				double value(0);
-				if (!Tools::strToDouble(item.c_str(), value)) {
-					// one malformed item invalidates the whole list, so that the
-					// distortion fields stay absent instead of half populated
-					distortionParams.clear();
-					break;
-				}
-				distortionParams.push_back(value);
-			}
-		}
-		// The DewarpData string has the following format:
-		// date;Fx,Fy,Cx,Cy,K1,K2,P1,P2,K3
-		// , where Fx, Fy are focal lengths in pixels, Cx, Cy are optical center offsets from the image center in pixels
-		if (distortionParams.size() == 9) {
+		if (ParseXMP::Value(document, "drone-dji:DewarpData", distortionParams)) {
 			Distortion.K1 = distortionParams[4];
 			Distortion.K2 = distortionParams[5];
 			Distortion.P1 = distortionParams[6];
@@ -2292,7 +2307,7 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 	SetFieldIf(FIELD_ID_GPano_CroppedAreaTopPixels, ParseXMP::Value(document, "GPano:CroppedAreaTopPixels", GPano.CroppedAreaTopPixels));
 
 	// parse GCamera:MicroVideo
-	if (ParseXMP::Text(document, "GCamera:MicroVideo") != NULL) {
+	if (ParseXMP::Has(document, "GCamera:MicroVideo")) {
 		SetFieldIf(FIELD_ID_MicroVideo_HasMicroVideo, ParseXMP::Value(document, "GCamera:MicroVideo", MicroVideo.HasMicroVideo));
 		SetFieldIf(FIELD_ID_MicroVideo_MicroVideoVersion, ParseXMP::Value(document, "GCamera:MicroVideoVersion", MicroVideo.MicroVideoVersion));
 		SetFieldIf(FIELD_ID_MicroVideo_MicroVideoOffset, ParseXMP::Value(document, "GCamera:MicroVideoOffset", MicroVideo.MicroVideoOffset));
@@ -2301,7 +2316,7 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 	// deliberately not an "else" of the block above: the two write to disjoint fields, so a
 	// transitional file declaring both attributes reports both instead of losing one of them,
 	// and neither can overwrite the other's data
-	if (ParseXMP::Text(document, "GCamera:MotionPhoto") != NULL) {
+	if (ParseXMP::Has(document, "GCamera:MotionPhoto")) {
 		SetFieldIf(FIELD_ID_MicroVideo_HasMotionPhoto, ParseXMP::Value(document, "GCamera:MotionPhoto", MicroVideo.HasMotionPhoto));
 		// the container gives the video item's *length*; it is deliberately not stored in
 		// MicroVideoOffset, which is an offset from the end of the file - a different

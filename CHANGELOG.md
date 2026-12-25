@@ -41,7 +41,7 @@ this project uses [Semantic Versioning](https://semver.org/).
 - **All the `rdf:Description` elements of the XMP are read, in JPEG files too**;
   only the first one was. exiftool and other tools write one per namespace, so
   an image edited with them lost most of its XMP fields. A property found in
-  several is taken from the first. `GCamera:MicroVideo` and
+  several is taken from the first where its value is valid. `GCamera:MicroVideo` and
   `GCamera:MotionPhoto` are also recognized when stored as elements rather than
   attributes, as the same tools do. No sample had a result that changes; for
   `dji_phantom4_2.jpg` after an edit by exiftool, now a sample of its own:
