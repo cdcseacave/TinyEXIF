@@ -1289,12 +1289,8 @@ int EXIFInfo::parseFrom(std::istream& stream, EXIFDecompressor decompressor, voi
 			return buffer.data();
 		}
 		bool SkipBuffer(unsigned desiredLength) override {
-			if (stream.seekg(desiredLength, std::ios::cur))
-				return true;
-			if (stream.bad())
-				return false;
-			// the stream can not seek, e.g. a pipe: read what is skipped
-			stream.clear();
+			// read, not seek: a pipe can not, and trying loses what is buffered of it with the
+			// MSVC runtime; a segment is at most 64 KB
 			return stream.ignore(desiredLength).gcount() == (std::streamsize)desiredLength;
 		}
 	private:

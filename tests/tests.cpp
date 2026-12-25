@@ -3,6 +3,10 @@
 // of corruptions of each file format. The files are generated in memory.
 //
 //   TinyEXIFtests [--verbose]                 run the tests; exits 1 if any fails
+//   TinyEXIFtests --pipe file...              compare the metadata of each JPEG read from a pipe
+//                                             with the one read from memory
+//   TinyEXIFtests --write [file]              write the file, or a generated JPEG, to the output;
+//                                             the other end of these pipes
 //   TinyEXIFtests --mutate COUNT [--start INDEX] [file...]
 //                                             parse COUNT random corruptions, spread over the
 //                                             generated files and the given ones; meant for a
@@ -18,12 +22,19 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <sstream>
 #include <streambuf>
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <stdio.h>
+#endif
 
 #if defined(__SANITIZE_ADDRESS__)
 #define TESTS_ADDRESS_SANITIZER
@@ -321,14 +332,27 @@ private:
 	const Bytes& data;
 };
 
-// A stream that can only move forward by reading, like a pipe
+// A stream that can only move forward by reading, like a pipe. A failed seek loses what is
+// buffered, as with the pipes of the MSVC runtime.
 class PipeBuffer : public std::streambuf {
 public:
-	explicit PipeBuffer(const Bytes& _data) : data(_data.begin(), _data.end()) {
-		setg(&data[0], &data[0], &data[0] + data.size());
+	explicit PipeBuffer(const Bytes& _data) : data(_data.begin(), _data.end()), position(0) {}
+protected:
+	int_type underflow() override {
+		if (position == data.size())
+			return traits_type::eof();
+		const size_t length(std::min<size_t>(data.size() - position, 100));
+		setg(&data[position], &data[position], &data[position] + length);
+		position += length;
+		return traits_type::to_int_type(*gptr());
+	}
+	pos_type seekoff(off_type, std::ios_base::seekdir, std::ios_base::openmode) override {
+		setg(NULL, NULL, NULL);
+		return pos_type(off_type(-1));
 	}
 private:
 	std::string data;
+	size_t position; // of the end of the buffered part
 };
 
 // The buffer of a stream that fails at one of the reads
@@ -360,10 +384,7 @@ static int Parse(const Bytes& data, EXIFInfo& info, const std::string& name, EXI
 	CHECK(other.parseFrom(source, decompressor, NULL) == ret && Same(info, other), name);
 	CHECK(!source.outOfRange, name);
 	std::istringstream stream(std::string(data.begin(), data.end()));
-	const int retStream(other.parseFrom(stream, decompressor, NULL));
-	// (a JPEG cut inside a segment that is skipped is only noticed by the memory readers)
-	const bool isJPEG(data.size() >= 2 && data[0] == 0xff && data[1] == 0xd8);
-	CHECK(isJPEG || (retStream == ret && Same(info, other)), name);
+	CHECK(other.parseFrom(stream, decompressor, NULL) == ret && Same(info, other), name);
 	return ret;
 }
 
@@ -762,6 +783,118 @@ static void TestJXLBoxes() {
 	CHECK(info.parseFrom(largeSource) == PARSE_CORRUPT_DATA && largeSource.bytes < 100, "large box");
 }
 
+// Every field, for two results to be compared in full
+static std::string Describe(const EXIFInfo& info) {
+	std::ostringstream os;
+	os.precision(17);
+	const std::vector<FieldID> fields(info.GetFields());
+	for (size_t i=0; i<fields.size(); ++i)
+		os << FieldName(fields[i]) << '|';
+	const auto add = [&os](std::initializer_list<double> values) {
+		for (double value: values)
+			os << value << '|';
+	};
+	const auto addText = [&os](std::initializer_list<std::string> values) {
+		for (const std::string& value: values)
+			os << value.size() << ':' << value << '|';
+	};
+	add({(double)info.Fields, (double)info.ImageWidth, (double)info.ImageHeight, (double)info.RelatedImageWidth, (double)info.RelatedImageHeight,
+		(double)info.Orientation, info.XResolution, info.YResolution, (double)info.ResolutionUnit, (double)info.BitsPerSample, info.ExposureTime, info.FNumber,
+		(double)info.ExposureProgram, (double)info.ISOSpeedRatings, info.ShutterSpeedValue, info.ApertureValue, info.MaxApertureValue, info.BrightnessValue,
+		info.ExposureBiasValue, info.SubjectDistance, info.FocalLength, (double)info.Flash, (double)info.MeteringMode, (double)info.LightSource, (double)info.ProjectionType});
+	addText({info.ImageDescription, info.Make, info.Model, info.SerialNumber, info.Software, info.DateTime, info.DateTimeOriginal,
+		info.DateTimeDigitized, info.SubSecTimeOriginal, info.Copyright});
+	for (size_t i=0; i<info.SubjectArea.size(); ++i)
+		add({(double)info.SubjectArea[i]});
+	add({info.Calibration.FocalLength, info.Calibration.OpticalCenterX, info.Calibration.OpticalCenterY, (double)info.Distortion.DewarpFlag,
+		info.Distortion.K1, info.Distortion.K2, info.Distortion.P1, info.Distortion.P2, info.Distortion.K3});
+	const EXIFInfo::LensInfo_t& lens(info.LensInfo);
+	add({lens.FStopMin, lens.FStopMax, lens.FocalLengthMin, lens.FocalLengthMax, lens.DigitalZoomRatio, lens.FocalLengthIn35mm,
+		lens.FocalPlaneXResolution, lens.FocalPlaneYResolution, (double)lens.FocalPlaneResolutionUnit});
+	const EXIFInfo::Geolocation_t& geo(info.GeoLocation);
+	add({geo.Latitude, geo.Longitude, geo.Altitude, (double)geo.AltitudeRef, geo.RelativeAltitude, geo.RollDegree, geo.PitchDegree, geo.YawDegree,
+		geo.SpeedX, geo.SpeedY, geo.SpeedZ, geo.AccuracyXY, geo.AccuracyZ, geo.GPSDOP, (double)geo.GPSDifferential,
+		geo.LatComponents.degrees, geo.LatComponents.minutes, geo.LatComponents.seconds, (double)geo.LatComponents.direction,
+		geo.LonComponents.degrees, geo.LonComponents.minutes, geo.LonComponents.seconds, (double)geo.LonComponents.direction});
+	const EXIFInfo::GPano_t& pano(info.GPano);
+	add({pano.PosePitchDegrees, pano.PoseRollDegrees, pano.PoseHeadingDegrees, (double)pano.CroppedAreaImageWidthPixels, (double)pano.CroppedAreaImageHeightPixels,
+		(double)pano.FullPanoWidthPixels, (double)pano.FullPanoHeightPixels, (double)pano.CroppedAreaLeftPixels, (double)pano.CroppedAreaTopPixels});
+	const EXIFInfo::MicroVideo_t& video(info.MicroVideo);
+	add({(double)video.HasMicroVideo, (double)video.MicroVideoVersion, (double)video.MicroVideoOffset, (double)video.HasMotionPhoto, (double)video.MotionPhotoLength});
+	addText({lens.Make, lens.Model, geo.GPSMapDatum, geo.GPSTimeStamp, geo.GPSDateStamp, pano.ProjectionType, video.MotionPhotoMime});
+	for (size_t i=0; i<info.MPImages.size(); ++i) {
+		const EXIFInfo::MPImage_t& image(info.MPImages[i]);
+		add({(double)image.Type, (double)image.Format, (double)image.Flags, (double)image.Length, (double)image.Offset});
+	}
+	return os.str();
+}
+
+// A JPEG whose skipped segments are larger than the buffer of any stream
+static Bytes MakeLongJPEG() {
+	const Bytes other(20000, 0xa5), xmp(Text(std::string("http://ns.adobe.com/xap/1.0/\0", 29) + g_XMP));
+	return MakeJPEG(std::vector<Bytes>({MakeSegment(0xe0, Bytes(100, 0xa5)), MakeSegment(0xe2, other), EXIFSegment(MakeTIFF(true, false, false)),
+		MakeSegment(0xe2, other), MakeSegment(0xed, Bytes(3000, 0xa5)), MakeSegment(0xe1, xmp), MakeSegment(0xdb, other)}));
+}
+static bool ReadFile(const char* path, Bytes& data) {
+	std::ifstream stream(path, std::ios::binary);
+	data.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+	return !data.empty();
+}
+static int WriteOutput(const Bytes& data) {
+#ifdef _WIN32
+	_setmode(_fileno(stdout), _O_BINARY);
+#endif
+	return std::fwrite(data.data(), 1, data.size(), stdout) == data.size() ? 0 : 1;
+}
+
+// Parse a JPEG from a real pipe, written by another process of this program, and compare the
+// result with the one of 'data'; 'path' is the file holding it, or empty for the generated one
+static const char* g_program(NULL);
+static bool IsSamePiped(const std::string& path, const Bytes& data) {
+	std::string command("\"" + std::string(g_program) + "\" --write" + (path.empty() ? "" : " \"" + path + "\""));
+	EXIFInfo info, reference;
+	int ret(-1);
+#if defined(_MSC_VER)
+	command = "\"" + command + "\""; // cmd.exe removes the outer quotes
+	std::FILE* const pipe(_popen(command.c_str(), "rb"));
+	if (pipe == NULL)
+		return false;
+	{
+		std::ifstream stream(pipe);
+		ret = info.parseFrom(stream);
+	}
+	_pclose(pipe);
+#elif !defined(_WIN32)
+	std::FILE* const pipe(popen(command.c_str(), "r"));
+	if (pipe == NULL)
+		return false;
+	{
+		std::ifstream stream(("/dev/fd/" + std::to_string(fileno(pipe))).c_str(), std::ios::binary);
+		ret = info.parseFrom(stream);
+	}
+	pclose(pipe);
+#else
+	return true; // the runtime has no way to make a stream of a pipe
+#endif
+	return ret == reference.parseFrom(data.data(), (unsigned)data.size()) && Describe(info) == Describe(reference);
+}
+static int ComparePiped(int count, const char** paths) {
+	int differ(0);
+	for (int i=0; i<count; ++i) {
+		Bytes data;
+		if (!ReadFile(paths[i], data)) {
+			std::printf("error: can not read '%s'\n", paths[i]);
+			return 1;
+		}
+		if (!IsSamePiped(paths[i], data)) {
+			std::printf("FAILED: '%s' differs when read from a pipe\n", paths[i]);
+			++differ;
+		}
+	}
+	std::printf("%d files read from a pipe, %d differ\n", count, differ);
+	return differ ? 1 : 0;
+}
+
 static void TestStreams() {
 	EXIFInfo info;
 	// a file inside a larger stream starts where the stream is
@@ -794,6 +927,7 @@ static void TestStreams() {
 		if (length == jpeg.size())
 			CheckCamera(info, true, "segments");
 	}
+	CHECK(IsSamePiped("", MakeLongJPEG()), "pipe");
 	// a file that can not be read any more from some point on
 	for (size_t i=0; i<files.size(); ++i)
 		for (unsigned reads=0; reads<40; ++reads) {
@@ -1129,6 +1263,13 @@ static int Mutate(unsigned long start, unsigned long count, std::vector<File>& f
 }
 
 int main(int argc, const char** argv) {
+	g_program = argv[0];
+	if (argc >= 2 && std::string(argv[1]) == "--write") {
+		Bytes data(MakeLongJPEG());
+		return argc >= 3 && !ReadFile(argv[2], data) ? 1 : WriteOutput(data);
+	}
+	if (argc >= 3 && std::string(argv[1]) == "--pipe")
+		return ComparePiped(argc-2, argv+2);
 	std::vector<File> files(MakeFiles());
 	if (argc >= 3 && std::string(argv[1]) == "--mutate") {
 		int i(3);
@@ -1138,9 +1279,8 @@ int main(int argc, const char** argv) {
 			i = 5;
 		}
 		for (; i<argc; ++i) {
-			std::ifstream stream(argv[i], std::ios::binary);
-			const File file = {argv[i], Bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>())};
-			if (file.data.empty()) {
+			File file = {argv[i], Bytes()};
+			if (!ReadFile(argv[i], file.data)) {
 				std::printf("error: can not read '%s'\n", argv[i]);
 				return 1;
 			}

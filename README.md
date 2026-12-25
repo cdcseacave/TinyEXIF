@@ -192,8 +192,10 @@ from the first where its value is valid.
 In a TIFF and a JPEG XL the EXIF is parsed first and the XMP after it, wherever they are in the file;
 in a JPEG, in the order of the segments. Where both carry a value for the same field, the one parsed
 last wins, with two exceptions that only fill in a missing value: the XMP `tiff:` fields, and the DJI
-flight speed from XMP, which the binary MakerNote overrides. XMP inside the EXIF block of a JPEG or a
-JPEG XL (tag 700, of type BYTE or UNDEFINED) takes the place of the XMP segments or boxes after it.
+flight speed from XMP, which the binary MakerNote overrides.
+
+Only one XMP packet is read. If the EXIF block of a JPEG holds one (tag 700, of type BYTE or
+UNDEFINED), the XMP segment after it is not read; in a JPEG XL, neither are the XMP boxes.
 
 ### Orientation
 
@@ -579,7 +581,7 @@ each one pins.
 `TinyEXIFtests`, built with `-DBUILD_TESTS=ON`, covers what the demo does not reach: the other
 inputs, the decompression function, and every truncation and many corruptions of files it generates.
 Its `--mutate COUNT [file...]` parses random corruptions of them and of the given files, the same on
-every platform.
+every platform, and `--pipe file...` compares each JPEG read from a pipe with the same read from memory.
 
 ## License
 

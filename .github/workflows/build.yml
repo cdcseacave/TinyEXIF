@@ -48,6 +48,7 @@ jobs:
           suffix=
           if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
           builds/vcpkg/Release/TinyEXIFtests$suffix
+          builds/vcpkg/Release/TinyEXIFtests$suffix --pipe Samples/*.jpg Samples/fuzz/*.jpg
           python3 TestSamples.py --binary builds/vcpkg/Release/TinyEXIFdemo$suffix
 
   sanitize:
@@ -93,6 +94,7 @@ jobs:
       - name: Run the tests and random corruptions of their files under ASan+UBSan
         run: |
           build-sanitize/TinyEXIFtests
+          build-sanitize/TinyEXIFtests --pipe Samples/*.jpg Samples/fuzz/*.jpg
           build-sanitize/TinyEXIFtests --mutate 200000 Samples/fuzz/*.tif Samples/fuzz/*.jxl
 
   big-endian:

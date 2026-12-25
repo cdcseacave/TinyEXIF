@@ -71,13 +71,15 @@ this project uses [Semantic Versioning](https://semver.org/).
 
 - A JPEG read from an `std::istream` that can not seek, as a pipe, was invalid if
   it had anything in front of the EXIF, as nearly all have, since skipping it
-  took a seek. It is now skipped by reading it.
+  took a seek. It is now skipped by reading it. As a result, a file cut inside a
+  skipped segment, with no metadata before it, returns `PARSE_INVALID_JPEG` from
+  a stream too, and not `PARSE_ABSENT_DATA`.
 - `parseFromXMPSegmentXML()` with a null pointer and a length other than 0
   crashed; it now returns `PARSE_ABSENT_DATA`.
-- An XMP packet in tag 700 of an EXIF block is also read if its type is BYTE, the
-  one the XMP specification asks for, and not only UNDEFINED. This concerns JPEG
-  files with the packet inside the EXIF, which is rare, and the blocks given to
-  `parseFromEXIFSegment()`.
+- An XMP packet in tag 700 of an EXIF block is read if its type is BYTE, the one the
+  XMP specification asks for, as it already was if UNDEFINED. **In a JPEG with such
+  a tag, which is rare, it is now the XMP read, and the XMP segment after it is
+  not**: a field that is only in the segment is then absent.
 
 ### Security
 - **CPU-exhaustion DoS via the attributes of an XMP element (CWE-407):** TinyXML2
@@ -85,7 +87,9 @@ this project uses [Semantic Versioning](https://semver.org/).
   a JPEG segment take about 0.1 s; the larger packets that `parseFromXMPSegmentXML()`
   accepts, and that TIFF and JPEG XL files can hold, would take from half a minute
   to hours. A packet is now parsed only if it has at most 1 MiB, 65536 XML nodes,
-  and 512 attributes in any element, which also bounds the memory.
+  and 512 attributes in any element, which also bounds the memory. An XMP packet in
+  tag 700 of a block given to `parseFromEXIFSegment()` is read only up to 64 KB, the
+  most a JPEG segment can hold; a larger one is skipped.
 
 The API and the ABI only gain functions, classes and enumerators: programs built
 with 1.2.x work with the 1.3.0 shared library.
