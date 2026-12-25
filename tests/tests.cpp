@@ -395,6 +395,41 @@ static void TestTIFF() {
 	CHECK(info.parseFrom(source) == PARSE_SUCCESS && info.Make == "Maker" && source.bytes < 1024, "large");
 }
 
+// An entry says the width of its value twice, through its format and through the type of the
+// file, and only some formats are offsets. The pointer is the last entry, for the sanitizers
+// to see a read wider than its field.
+static void TestTIFFPointers() {
+	EXIFInfo info;
+	for (int variant=0; variant<4; ++variant) {
+		const bool intel(variant%2 == 0), big(variant >= 2);
+		for (uint16_t format=0; format<20; ++format) {
+			for (uint16_t count=0; count<3; ++count) {
+				TIFFBuilder tiff(intel, big);
+				TIFFBuilder::Tags gps, tags;
+				gps.push_back(tiff.Rationals(6, {12345, 100}));
+				const uint64_t gpsIFD(tiff.AddIFD(gps));
+				const bool is32(format == 4 || format == 13), is64(format == 16 || format == 18);
+				tags.push_back(tiff.Ascii(0x010f, "Maker"));
+				const TIFFBuilder::Tag pointer = {0x8825, format, count, Number(gpsIFD, big && !is32 ? 8 : 4, intel)};
+				tags.push_back(pointer);
+				const std::string name("pointer " + std::to_string(variant) + " " + std::to_string(format) + " " + std::to_string(count));
+				CHECK(Parse(tiff.Finish(tiff.AddIFD(tags)), info, name) == PARSE_SUCCESS && info.Make == "Maker", name);
+				CHECK(info.GeoLocation.hasAltitude() == (count == 1 && (is32 || (big && is64))), name);
+			}
+		}
+	}
+	// two LONGs do not fit in a classic entry, which holds their offset, not the first of them
+	for (int big=0; big<2; ++big) {
+		TIFFBuilder tiff(true, big != 0);
+		TIFFBuilder::Tags tags;
+		tags.push_back(tiff.Integers(0x00fe, 4, {0, 1}));
+		tags.push_back(tiff.Integers(0x0100, 4, {640, 1}));
+		tags.push_back(tiff.Integers(0x0101, 4, {480, 1}));
+		CHECK(Parse(tiff.Finish(tiff.AddIFD(tags)), info, "two sizes") == PARSE_SUCCESS, "two sizes");
+		CHECK(info.ImageWidth == (big ? 640u : 0u) && info.ImageHeight == (big ? 480u : 0u), "two sizes");
+	}
+}
+
 static void TestTIFFLimits() {
 	EXIFInfo info;
 	// thousands of pointers to the same IFD, or to the one holding them, are followed once
@@ -555,12 +590,13 @@ static void TestXMPDescriptions() {
 }
 #endif // TINYEXIF_NO_XMP_SUPPORT
 
-// Every truncation of every file, and every byte, 4 and 8 bytes of it overwritten with the
-// extreme values an offset, a count or a size can have. Which of them parse depends on the
-// position; that they return, agree and read a bounded amount does not.
+// Every truncation of every file; every byte, 4 and 8 bytes of it overwritten with the extreme
+// values an offset, a count or a size can have; and every byte with every small number, which
+// takes each IFD entry through all the formats, valid or not. Which of them parse depends on
+// the position; that they return, agree and read a bounded amount does not.
 static void TestCorruptions(const std::vector<File>& files) {
-	const uint8_t fills[] = {0x00, 0x01, 0x7f, 0x80, 0xff};
-	const size_t sizes[] = {1, 4, 8};
+	const uint8_t fills[] = {0x00, 0x01, 0x7f, 0x80, 0xff, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+	const size_t numExtremes(5), sizes[] = {1, 4, 8};
 	for (size_t i=0; i<files.size(); ++i) {
 		const File& file(files[i]);
 		EXIFInfo info;
@@ -571,7 +607,7 @@ static void TestCorruptions(const std::vector<File>& files) {
 		}
 		for (size_t position=0; position<file.data.size(); ++position)
 			for (size_t s=0; s<3; ++s)
-				for (size_t f=0; f<sizeof(fills); ++f) {
+				for (size_t f=0; f<(s==0 ? sizeof(fills) : numExtremes); ++f) {
 					Bytes corrupt(file.data);
 					for (size_t j=position; j<std::min(position+sizes[s], corrupt.size()); ++j)
 						corrupt[j] = fills[f];
@@ -630,6 +666,7 @@ int main(int argc, const char** argv) {
 	}
 	TestFormats(files);
 	TestTIFF();
+	TestTIFFPointers();
 	TestTIFFLimits();
 	TestBlocks();
 	TestCompressed();

@@ -1647,15 +1647,15 @@ private:
 			std::vector<uint8_t> value;
 			switch (tag) {
 			case 0x00fe: // NewSubfileType: 1 for a reduced resolution version of another image
-				if (isFirst)
+				if (isFirst && isInlined)
 					isReduced = (ParseInteger(inlined, format) & 1) != 0;
 				continue;
 			case 0x0100:
-				if (isFirst)
+				if (isFirst && isInlined)
 					ImageWidth = ParseInteger(inlined, format);
 				continue;
 			case 0x0101:
-				if (isFirst)
+				if (isFirst && isInlined)
 					ImageHeight = ParseInteger(inlined, format);
 				continue;
 			case 0x02bc:
@@ -1677,8 +1677,11 @@ private:
 				break;
 			case 0x8769:
 			case 0x8825: {
-				// the Exif and GPS sub-IFDs; inside another sub-IFD the pointers mean nothing
-				const uint32_t sub_ifd(isFirst && count == 1 && valueSize >= 4 ?
+				// the Exif and GPS sub-IFDs; inside another sub-IFD the pointers mean nothing.
+				// A pointer is a LONG or an IFD, or in a BigTIFF a LONG8 or an IFD8: these do
+				// not fit in a classic entry, whose 4 bytes must not be read as 8
+				const bool isPointer(count == 1 && isInlined && (format == 4 || format == 13 || format == 16 || format == 18));
+				const uint32_t sub_ifd(isFirst && isPointer ?
 					CopyIFD(valueSize == 8 ? EntryParser::parse64(inlined, alignIntel) : EntryParser::parse32(inlined, alignIntel), false) : 0);
 				if (sub_ifd == 0)
 					continue;
@@ -1720,7 +1723,8 @@ private:
 	uint64_t ParseOffset(const uint8_t* buf) const {
 		return bigTIFF ? EntryParser::parse64(buf, alignIntel) : EntryParser::parse32(buf, alignIntel);
 	}
-	// a SHORT or LONG stored in its entry; 0 for any other format
+	// the first SHORT or LONG of a value stored in its entry, which the caller checks; 0 for
+	// any other format
 	uint32_t ParseInteger(const uint8_t* buf, uint16_t format) const {
 		return format == 3 ? EntryParser::parse16(buf, alignIntel) : format == 4 ? EntryParser::parse32(buf, alignIntel) : 0;
 	}
