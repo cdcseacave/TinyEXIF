@@ -301,6 +301,8 @@ public:
 	// Parsing function for an XMP segment. This is used internally by parseFrom()
 	// but can be called for special cases where only the XMP section is 
 	// available (i.e., a blob starting with the bytes "http://ns.adobe.com/xap/1.0/\0").
+	// A packet over 1 MiB, or with more than 65536 XML nodes or 512 attributes in an element,
+	// is not parsed (PARSE_ABSENT_DATA), as parsing it could take a very long time.
 	int parseFromXMPSegment(const uint8_t* buf, unsigned len);
 	int parseFromXMPSegmentXML(const char* szXML, unsigned len);
 #endif // TINYEXIF_NO_XMP_SUPPORT

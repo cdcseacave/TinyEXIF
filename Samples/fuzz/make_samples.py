@@ -765,6 +765,17 @@ def tiff_pointer_width():
 	return b'II' + struct.pack('<HI', 42, 8) + ifd([entry(EXIF_IFD_POINTER, FMT_RATIONAL, 1, b'\x08\x00\x00\x00', '<')], '<')
 
 
+def tiff_xmp_attributes():
+	"""XMP with 1100 attributes in one element, a small case of quadratic time.
+
+	tinyxml2 compares each with all the previous ones; with the 1 MB a TIFF can hold, that
+	took half a minute. The packet is refused, and the EXIF is read.
+	"""
+	attributes = ''.join(" a{}=''".format(i) for i in range(1100))
+	packet = CAMERA_XMP.replace(b'<rdf:Description ', b'<rdf:Description' + attributes.encode('ascii') + b' ', 1)
+	return tiff_file('<', xmp_packet=packet)
+
+
 def box(box_type, content, size=None):
 	"""One JPEG XL box; `size` overrides the size field, 1 storing the size in 64 bits."""
 	if size == 1:
@@ -862,6 +873,7 @@ FILES = (
 	('poc-bigtiff-counts-wrap.tif', bigtiff_counts_wrap),
 	('poc-tiff-ifd-loop.tif', tiff_ifd_loop),
 	('poc-tiff-pointer-width.tif', tiff_pointer_width),
+	('poc-tiff-xmp-attributes.tif', tiff_xmp_attributes),
 	('jxl-plain.jxl', jxl_plain),
 	('jxl-sizes.jxl', jxl_sizes),
 	('jxl-compressed.jxl', jxl_compressed),

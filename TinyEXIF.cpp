@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -57,15 +58,45 @@ namespace Tools {
 		return NULL;
 	}
 
-	// split an input string with a delimiter and fill a string vector
-	static void strSplit(const std::string& str, char delim, std::vector<std::string>& values) {
-		values.clear();
-		std::string::size_type start(0), end(0);
-		while (end != std::string::npos) {
-			end = str.find(delim, start);
-			values.emplace_back(str.substr(start, end-start));
-			start = end + 1;
+	// Check that the XML has a reasonable number of nodes, and of attributes in each element,
+	// before tinyxml2 parses it: it compares every attribute with all the previous ones of the
+	// element, so 1 MB of them in a single one takes half a minute, and every node takes over
+	// 100 bytes, even one written with 3. Real packets have a few hundred nodes, and at most a
+	// few hundred attributes in an element. This is a single pass that follows the syntax as
+	// tinyxml2 does. It does not validate it: where tinyxml2 would stop with an error, what is
+	// counted from there on does not matter.
+	static bool isBoundedXML(const char* it, const char* end) {
+		const unsigned MAX_NODES = 65536, MAX_ATTRIBUTES = 512;
+		static const char* const sections[][2] = {{"?", "?>"}, {"!--", "-->"}, {"![CDATA[", "]]>"}, {"!", ">"}};
+		unsigned num_nodes(0);
+		while ((it=std::find(it, end, '<')) != end) {
+			if (++num_nodes > MAX_NODES)
+				return false;
+			++it;
+			// a declaration, comment, CDATA or DTD goes on to its own terminator
+			bool isElement(true);
+			for (const char* const (&section)[2]: sections) {
+				const size_t length(strlen(section[0]));
+				if ((size_t)(end - it) < length || !std::equal(section[0], section[0] + length, it))
+					continue;
+				it = std::search(it + length, end, section[1], section[1] + strlen(section[1]));
+				isElement = false;
+				break;
+			}
+			if (!isElement)
+				continue;
+			// in the tag of an element, only the value of an attribute can be quoted
+			unsigned num_attributes(0);
+			for (; it != end && *it != '>'; ++it) {
+				if (*it != '"' && *it != '\'')
+					continue;
+				if (++num_attributes > MAX_ATTRIBUTES)
+					return false;
+				if ((it=std::find(it + 1, end, *it)) == end)
+					return true;
+			}
 		}
+		return true;
 	}
 
 	// true if a number was parsed out of 'str' and only whitespace follows it, given the
@@ -170,6 +201,10 @@ enum JPEG_MARKERS {
 	JM_COM   = 0xFE
 };
 
+
+// Size of the largest XMP packet parsed, in bytes; that of a camera is a few KB, and a JPEG
+// segment holds 64 KB. The memory taken by its XML tree is many times its size.
+static const uint32_t MAX_XMP_SIZE = 1024*1024;
 
 // Store 'value' in 'field' only if it is finite. Every floating point field must hold
 // a finite value or none: inf and NaN from a crafted file would otherwise read back as
@@ -664,8 +699,9 @@ void EXIFInfo::parseIFDExif(EntryParser& parser) {
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 		// XMP Metadata (Adobe technote 9-14-02): IFD0 and the EXIF SubIFD are each read once
 		// per EXIF segment and repeated tags are skipped, so this runs at most twice per
-		// segment, and not at all once XMP was parsed from an earlier segment
-		if (parser.IsUndefined() && !(Fields & FIELD_XMP)) {
+		// segment, and not at all once XMP was parsed from an earlier segment; the limit is
+		// that of a JPEG segment, for the blocks from other files, which can be larger
+		if (parser.IsUndefined() && parser.GetLength() <= UINT16_MAX && !(Fields & FIELD_XMP)) {
 			const std::string strXML(parser.FetchString());
 			if (parseFromXMPSegmentXML(strXML.c_str(), (unsigned)strXML.length()) == PARSE_SUCCESS)
 				Fields |= FIELD_XMP;
@@ -1610,7 +1646,7 @@ private:
 		MAX_ENTRIES = 4096, // of an IFD; real ones have a few dozens
 		MAX_VALUE_SIZE = 64*1024, // of a tag, in bytes; the tables locating the image data can be larger
 		MAX_MAKERNOTE_SIZE = 1024*1024,
-		MAX_BLOCK_SIZE = 16*1024*1024 // of all copied values, and of the XMP on its own
+		MAX_BLOCK_SIZE = 16*1024*1024 // of all copied values, without the XMP
 	};
 
 	// Copy an IFD to the end of the block and return its offset there, 0 if it can not be read
@@ -1661,7 +1697,7 @@ private:
 			case 0x02bc:
 				// XMP: parsed on its own, after the block, for the precedence between the two
 				// to be the same as in a JPEG
-				if (XMP.empty() && !isInlined && size <= MAX_BLOCK_SIZE && !ReadSource(source, ParseOffset(inlined), size, XMP))
+				if (XMP.empty() && !isInlined && size <= MAX_XMP_SIZE && !ReadSource(source, ParseOffset(inlined), size, XMP))
 					XMP.clear();
 				continue;
 			case 0x0102:
@@ -1783,7 +1819,7 @@ int EXIFInfo::parseFromTIFFFile(EXIFSource& source) {
 int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor, void* userData) {
 	const unsigned MAX_BOXES = 65536; // an image can be split in many
 	const unsigned MAX_XML_BOXES = 8; // tried until one is XMP
-	const uint32_t MAX_BOX_SIZE = 16*1024*1024; // of a metadata box, both compressed and not
+	const uint32_t MAX_EXIF_SIZE = 16*1024*1024; // of an EXIF box, both compressed and not
 	struct Box {
 		uint64_t offset, size; // of the content
 		bool compressed;
@@ -1846,7 +1882,7 @@ int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor
 	int error(PARSE_ABSENT_DATA);
 	std::vector<uint8_t> data;
 	for (const Box& box: exifs) {
-		int ret(box.Read(source, MAX_BOX_SIZE, decompressor, userData, data));
+		int ret(box.Read(source, MAX_EXIF_SIZE, decompressor, userData, data));
 		if (ret == PARSE_SUCCESS && (ret=parseFromEXIFBox(data.data(), (unsigned)data.size())) == PARSE_SUCCESS)
 			Fields |= FIELD_EXIF;
 		else
@@ -1854,10 +1890,13 @@ int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor
 		SetFieldIf(FIELD_ID_CompressedEXIF, ret == PARSE_COMPRESSED_DATA);
 	}
 #ifndef TINYEXIF_NO_XMP_SUPPORT
+	uint32_t maxSize(MAX_XMP_SIZE); // of all the boxes tried, so that several take no longer than one
 	for (const Box& box: xmls) {
 		if (Fields & FIELD_XMP)
 			break;
-		int ret(box.Read(source, MAX_BOX_SIZE, decompressor, userData, data));
+		int ret(box.Read(source, maxSize, decompressor, userData, data));
+		if (ret == PARSE_SUCCESS)
+			maxSize -= (uint32_t)data.size();
 		if (ret == PARSE_SUCCESS && (ret=parseFromXMPSegmentXML((const char*)data.data(), (unsigned)data.size())) == PARSE_SUCCESS)
 			Fields |= FIELD_XMP;
 		else
@@ -1953,6 +1992,8 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 		len = (unsigned)(szEnd - szXML);
 
 	// Try parsing the XML packet.
+	if (len > MAX_XMP_SIZE || !Tools::isBoundedXML(szXML, szXML + len))
+		return PARSE_ABSENT_DATA;
 	tinyxml2::XMLDocument doc;
 	const tinyxml2::XMLElement* document;
 	if (doc.Parse(szXML, len) != tinyxml2::XML_SUCCESS ||
@@ -1999,16 +2040,13 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 			const char* const szAttribute(Text(document, name));
 			if (szAttribute == NULL)
 				return false;
-			std::vector<std::string> values;
-			Tools::strSplit(szAttribute, '/', values);
+			const char* const szSlash(strchr(szAttribute, '/'));
+			if (szSlash == NULL)
+				return Tools::strToDouble(szAttribute, value);
 			double numerator(0), denominator(0);
-			switch (values.size()) {
-			case 1: return Tools::strToDouble(values.front().c_str(), value);
-			case 2: return Tools::strToDouble(values.front().c_str(), numerator) &&
-				Tools::strToDouble(values.back().c_str(), denominator) &&
+			return Tools::strToDouble(std::string(szAttribute, szSlash).c_str(), numerator) &&
+				Tools::strToDouble(szSlash + 1, denominator) &&
 				AssignFinite(value, numerator/denominator);
-			}
-			return false;
 		}
 		// same as previous function but with unsigned int results;
 		// values too large for uint32_t (a video item longer than 4GiB, for example) saturate

@@ -404,11 +404,16 @@ TinyEXIF is written to parse files that it did not create:
   stripped in EXIF ASCII fields) and are never silently altered. Callers writing them to terminals
   or line-oriented logs should escape control characters, escape sequences, and newlines to prevent
   ANSI escape injection (CWE-150) or log forging (CWE-117); `main.cpp` demonstrates safe escaping.
-- Of a TIFF or JPEG XL, at most 16 MiB are read for the EXIF and for each XMP packet, whatever the sizes
-  the file states, and at most 4096 tags per IFD and 65536 boxes are looked at.
-- Algorithmic complexity is bounded: duplicate tags within each IFD are filtered in $O(1)$ (first
-  occurrence wins), so XMP is parsed at most twice per segment and never again once it succeeds,
-  and multi-segment scans skip redundant metadata segments without re-parsing.
+- Of a TIFF or JPEG XL, at most 16 MiB are read for an EXIF block, whatever the sizes the file
+  states, and at most 4096 tags per IFD and 65536 boxes are looked at.
+- An XMP packet is parsed only if it has at most 1 MiB, 65536 XML nodes, and 512 attributes in any
+  element; an XMP tag inside an EXIF block, at most 64 KiB, as in a JPEG. TinyXML2 takes a time
+  quadratic in the attributes of an element, and memory many times the size of the packet; within
+  these limits the worst packet known takes a fraction of a second and a few tens of MB. A packet
+  over them, far from what cameras write, is reported as absent.
+- The work is bounded in every other respect too: duplicate tags within each IFD are filtered in
+  $O(1)$ (first occurrence wins), so XMP is parsed at most twice per EXIF block and never again once
+  it succeeds, and multi-segment scans skip redundant metadata segments without re-parsing.
 - A crafted regression corpus under `Samples/fuzz/` pins each of these, and CI runs the whole corpus
   under AddressSanitizer and UndefinedBehaviorSanitizer, on a big-endian CPU, and with gcc warnings
   as errors. A libFuzzer harness is in `fuzz/`.

@@ -2,7 +2,7 @@
 // other than a file stream, the decompression function, and every truncation and thousands
 // of corruptions of each file format. The files are generated in memory.
 //
-//   TinyEXIFtests                             run the tests; exits 1 if any fails
+//   TinyEXIFtests [--verbose]                 run the tests; exits 1 if any fails
 //   TinyEXIFtests --mutate COUNT [file...]    parse COUNT random corruptions, spread over the
 //                                             generated files and the given ones; meant for a
 //                                             build with sanitizers, which do the checking
@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <iterator>
 #include <random>
@@ -25,6 +26,7 @@ using namespace TinyEXIF;
 
 typedef std::vector<uint8_t> Bytes;
 
+static bool g_verbose(false);
 static unsigned g_checks(0), g_failures(0);
 static void Check(bool passed, const char* expression, int line, const std::string& what) {
 	++g_checks;
@@ -540,7 +542,7 @@ static void TestJXLBoxes() {
 	TestSource source(flood);
 	CHECK(info.parseFrom(source) == PARSE_ABSENT_DATA && source.reads < 70000, "flood");
 	// a metadata box over the size limit is not read
-	Bytes large(MakeJXL({MakeBox("xml ", Bytes(16*1024*1024+1, ' '))}));
+	const Bytes large(MakeJXL({MakeBox("xml ", Bytes(1024*1024+1, ' ')), MakeBox("Exif", Bytes(16*1024*1024+1))}));
 	TestSource largeSource(large);
 	CHECK(info.parseFrom(largeSource) == PARSE_CORRUPT_DATA && largeSource.bytes < 100, "large box");
 }
@@ -587,6 +589,106 @@ static void TestXMPDescriptions() {
 	CHECK(info.parseFromXMPSegmentXML(xmp.data(), (unsigned)xmp.size()) == PARSE_SUCCESS, "descriptions");
 	CHECK(Near(info.GeoLocation.RollDegree, 1), "descriptions");
 	CHECK(info.MicroVideo.HasMotionPhoto == 1 && info.MicroVideo.MotionPhotoLength == 77, "descriptions");
+}
+
+static int ParseXML(EXIFInfo& info, const std::string& xmp) {
+	info.clear();
+	return info.parseFromXMPSegmentXML(xmp.data(), (unsigned)xmp.size());
+}
+// A distinct attribute name for each number, as short as it gets
+static std::string AttributeName(unsigned i) {
+	std::string name;
+	for (; name.empty() || i > 0; i/=52)
+		name += (char)(i%52 < 26 ? 'a' + i%52 : 'A' + i%52 - 26);
+	return name;
+}
+static std::string Attributes(unsigned count) {
+	std::string attributes;
+	for (unsigned i=0; i<count; ++i)
+		attributes += " " + AttributeName(i) + "=''";
+	return attributes;
+}
+
+static void TestXMPLimits() {
+	const std::string roll("<rdf:Description rdf:about='DJI Meta Data' drone-dji:GimbalRollDegree='1'/>");
+	EXIFInfo info;
+	// the limits themselves: attributes of an element, nodes, and size
+	CHECK(ParseXML(info, XMP(roll + "<a" + Attributes(512) + "/>")) == PARSE_SUCCESS && Near(info.GeoLocation.RollDegree, 1), "512 attributes");
+	CHECK(ParseXML(info, XMP(roll + "<a" + Attributes(513) + "/>")) == PARSE_ABSENT_DATA, "513 attributes");
+	std::string nodes;
+	for (unsigned i=0; i<65000; ++i)
+		nodes += "<a/>";
+	CHECK(ParseXML(info, XMP(roll + nodes)) == PARSE_SUCCESS, "nodes");
+	CHECK(ParseXML(info, XMP(roll + nodes + nodes.substr(0, 4*600))) == PARSE_ABSENT_DATA, "too many nodes");
+	CHECK(ParseXML(info, XMP(roll + std::string(1024*1024 - 1000, ' '))) == PARSE_SUCCESS, "size");
+	CHECK(ParseXML(info, XMP(roll + std::string(1024*1024, ' '))) == PARSE_ABSENT_DATA, "too large");
+	// what looks like attributes or nodes where the syntax has none does not count, and the
+	// other way around nothing hides them
+	const std::string quotes(2000, '\''), tags(nodes + nodes.substr(0, 4*600)), many(Attributes(1000));
+	CHECK(ParseXML(info, XMP("<!--" + quotes + tags + "-->" + quotes + "<![CDATA[" + quotes + tags + "]]>" + roll)) == PARSE_SUCCESS, "text");
+	CHECK(ParseXML(info, XMP("<a b='" + tags + "' c=\"" + quotes + "\"/>" + roll)) == PARSE_SUCCESS, "quoted");
+	const char* const hiding[] = {"<!-->-->", "<!---->", "<!-- ' -->", "<![CDATA[ ' ]]>", "'", "\"", "<?a ' ?>", "<!a '>", "<a b='>' c=\"'\"/>", "<a b='\"'/>"};
+	for (size_t i=0; i<sizeof(hiding)/sizeof(hiding[0]); ++i)
+		CHECK(ParseXML(info, XMP(hiding[i] + roll + "<a" + many + "/>")) == PARSE_ABSENT_DATA, hiding[i]);
+
+	// the slowest and the largest trees within the limits, which must take well under a second;
+	// the bound is loose, for sanitizers and emulated CPUs, but half a minute without the limits
+	const size_t size(1024*1024 - 1000);
+	std::vector<std::pair<std::string, std::string> > packets;
+	const char* const elements[] = {"a", "rdf:Description"};
+	for (size_t i=0; i<2; ++i) {
+		const std::string element("<" + std::string(elements[i]) + Attributes(512) + "/>");
+		std::string packet;
+		while (packet.size() + element.size() < size)
+			packet += element;
+		packets.push_back(std::make_pair("attributes of " + std::string(elements[i]), packet));
+	}
+	const char* const small[] = {"<!>x", "<a/>x", "<rdf:Description/>"};
+	for (size_t i=0; i<3; ++i) {
+		std::string packet;
+		for (unsigned j=0; j<(i==2 ? 58000u : 65000u); ++j)
+			packet += small[i];
+		packets.push_back(std::make_pair(small[i], packet));
+	}
+	std::string nested;
+	for (unsigned i=0; i<60; ++i) {
+		for (unsigned j=0; j<480; ++j)
+			nested += "<a>";
+		for (unsigned j=0; j<480; ++j)
+			nested += "</a>";
+	}
+	packets.push_back(std::make_pair("nested", nested));
+	packets.push_back(std::make_pair("slashes", "<rdf:Description tiff:XResolution='" + std::string(size - 100, '/') + "'/>"));
+	packets.push_back(std::make_pair("digits", "<rdf:Description tiff:XResolution='" + std::string(size - 100, '1') + "'/>"));
+	std::string numbers;
+	while (numbers.size() < size - 100)
+		numbers += "1,";
+	packets.push_back(std::make_pair("numbers", "<rdf:Description drone-dji:DewarpData=';" + numbers + "'/>"));
+	for (size_t i=0; i<packets.size(); ++i) {
+		const std::clock_t start(std::clock());
+		CHECK(ParseXML(info, XMP(roll + packets[i].second)) == PARSE_SUCCESS && Near(info.GeoLocation.RollDegree, 1), packets[i].first);
+		const double seconds((double)(std::clock() - start) / CLOCKS_PER_SEC);
+		CHECK(seconds < 20, packets[i].first + " in " + std::to_string(seconds) + " s");
+		if (g_verbose)
+			std::printf("%-30s %.3f s\n", packets[i].first.c_str(), seconds);
+	}
+
+	// the size of the XMP a TIFF, an EXIF block and all the boxes of a JPEG XL can hold
+	const std::string valid(XMP(roll)), blank(XMP(std::string(700*1024, ' ')));
+	for (int extra=0; extra<2; ++extra) {
+		TIFFBuilder tiff(true, false);
+		TIFFBuilder::Tags image(1, tiff.Raw(0x02bc, 1, Text(valid + std::string(1024*1024 - valid.size() + extra, ' '))));
+		CHECK(Parse(tiff.Finish(tiff.AddIFD(image)), info, "tag 700") == PARSE_SUCCESS && info.Fields == (uint32_t)(extra ? FIELD_EXIF : FIELD_ALL), "tag 700");
+		TIFFBuilder block(true, false);
+		image.assign(1, block.Raw(0x02bc, 7, Text(valid + std::string(65535 - valid.size() + extra, ' '))));
+		const Bytes& data(block.Finish(block.AddIFD(image)));
+		info.clear();
+		CHECK(info.parseFromTIFFBlock(data.data(), (unsigned)data.size()) == PARSE_SUCCESS && info.Fields == (uint32_t)(extra ? FIELD_NA : FIELD_XMP), "block");
+	}
+	const Bytes notXMP(Text("<svg>" + blank + "</svg>"));
+	CHECK(Parse(MakeJXL({MakeBox("xml ", notXMP), MakeBox("xml ", Text(valid))}), info, "boxes") == PARSE_SUCCESS, "boxes");
+	CHECK(Parse(MakeJXL({MakeBox("xml ", notXMP), MakeBox("xml ", notXMP), MakeBox("xml ", Text(valid))}), info, "boxes") == PARSE_SUCCESS, "boxes");
+	CHECK(Parse(MakeJXL({MakeBox("xml ", notXMP), MakeBox("xml ", Text(valid + blank))}), info, "boxes") == PARSE_CORRUPT_DATA, "boxes");
 }
 #endif // TINYEXIF_NO_XMP_SUPPORT
 
@@ -664,6 +766,7 @@ int main(int argc, const char** argv) {
 		}
 		return Mutate(std::strtoul(argv[2], NULL, 10), files);
 	}
+	g_verbose = argc == 2 && std::string(argv[1]) == "--verbose";
 	TestFormats(files);
 	TestTIFF();
 	TestTIFFPointers();
@@ -674,6 +777,7 @@ int main(int argc, const char** argv) {
 	TestStreams();
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 	TestXMPDescriptions();
+	TestXMPLimits();
 #endif // TINYEXIF_NO_XMP_SUPPORT
 	TestCorruptions(files);
 	std::printf("%u checks, %u failures\n", g_checks, g_failures);

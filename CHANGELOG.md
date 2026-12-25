@@ -55,6 +55,14 @@ this project uses [Semantic Versioning](https://semver.org/).
   | `GeoLocation.Altitude` | 706.247 (GPS IFD) | 706.25 (XMP) |
   | `GeoLocation.YawDegree` | -58.79999924 (MakerNote) | -58.8 (XMP) |
 
+### Security
+- **CPU-exhaustion DoS via the attributes of an XMP element (CWE-407):** TinyXML2
+  compares every attribute with all the previous ones of its element. The 64 KB of
+  a JPEG segment take about 0.1 s; the larger packets that `parseFromXMPSegmentXML()`
+  accepts, and that TIFF and JPEG XL files can hold, would take from half a minute
+  to hours. A packet is now parsed only if it has at most 1 MiB, 65536 XML nodes,
+  and 512 attributes in any element, which also bounds the memory.
+
 The API and the ABI only gain functions, classes and enumerators: programs built
 with 1.2.x work with the 1.3.0 shared library.
 
