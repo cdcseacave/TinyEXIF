@@ -72,7 +72,9 @@ put them somewhere deliberate.
 
 `TinyEXIFtests --mutate COUNT [file...]` (built with `-DBUILD_TESTS=ON`) parses random corruptions
 of the TIFF, BigTIFF and JPEG XL files it generates and of the given ones. It has no coverage
-feedback, but it builds with any compiler, e.g. under AddressSanitizer with MSVC.
+feedback, but it builds with any compiler, e.g. under AddressSanitizer with MSVC. The corruptions are
+the same on every platform. A failure names the index of its corruption, which `--start INDEX`
+repeats, given the same files.
 
 ## What it found (2026-08-22 run)
 

@@ -485,7 +485,8 @@ each one pins.
 
 `TinyEXIFtests`, built with `-DBUILD_TESTS=ON`, covers what the demo does not reach: the other
 inputs, the decompression function, and every truncation and many corruptions of files it generates.
-Its `--mutate COUNT [file...]` parses random corruptions of them and of the given files.
+Its `--mutate COUNT [file...]` parses random corruptions of them and of the given files, the same on
+every platform.
 
 ## License
 

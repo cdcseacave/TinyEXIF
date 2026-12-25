@@ -3,24 +3,35 @@
 // of corruptions of each file format. The files are generated in memory.
 //
 //   TinyEXIFtests [--verbose]                 run the tests; exits 1 if any fails
-//   TinyEXIFtests --mutate COUNT [file...]    parse COUNT random corruptions, spread over the
+//   TinyEXIFtests --mutate COUNT [--start INDEX] [file...]
+//                                             parse COUNT random corruptions, spread over the
 //                                             generated files and the given ones; meant for a
-//                                             build with sanitizers, which do the checking
+//                                             build with sanitizers, which do the checking.
+//                                             They are the same on every platform, and INDEX
+//                                             repeats the one a failure names
 #include "TinyEXIF.h"
 #include <algorithm>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
 #include <iterator>
-#include <random>
 #include <sstream>
 #include <streambuf>
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__SANITIZE_ADDRESS__)
+#define TESTS_ADDRESS_SANITIZER
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define TESTS_ADDRESS_SANITIZER
+#endif
+#endif
 
 using namespace TinyEXIF;
 
@@ -781,20 +792,94 @@ static void TestCorruptions(const std::vector<File>& files) {
 	}
 }
 
-static int Mutate(unsigned long count, std::vector<File>& files) {
-	std::mt19937 random(1);
+// Positions that look like an IFD entry, in either byte order: a known format, then a count
+// that is not huge. Some are not, which does no harm.
+static std::vector<size_t> FindEntries(const Bytes& data) {
+	std::vector<size_t> entries;
+	for (size_t i=0; i+12<=data.size() && i<1024*1024; ++i) {
+		const uint8_t* const entry(&data[i]);
+		if ((entry[2] == 0 && entry[3] >= 1 && entry[3] <= 18 && entry[4] == 0 && entry[5] == 0) ||
+			(entry[3] == 0 && entry[2] >= 1 && entry[2] <= 18 && entry[6] == 0 && entry[7] == 0))
+			entries.push_back(i);
+	}
+	return entries;
+}
+
+// A generator of its own (SplitMix64), and at most one call in an expression, as the order of
+// evaluation inside one is not specified: a mutant only depends on its index and its file
+class Random {
+public:
+	explicit Random(uint64_t seed) : state(seed) {}
+	uint32_t operator () () {
+		uint64_t z(state += 0x9e3779b97f4a7c15ull);
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+		z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+		return (uint32_t)((z ^ (z >> 31)) >> 32);
+	}
+private:
+	uint64_t state;
+};
+
+// The mutant being parsed, told when it brings the program down: a sanitizer exits after its
+// report without returning here
+static unsigned long g_mutant(0);
+static const char* g_mutantFile(NULL);
+static void ReportMutant() {
+	if (g_mutantFile == NULL)
+		return;
+	std::fprintf(stderr, "\nFAILED mutant %lu, of '%s'; to repeat it, with the same files: --mutate 1 --start %lu\n", g_mutant, g_mutantFile, g_mutant);
+	std::fflush(stderr);
+}
+static void OnSignal(int signal) {
+	ReportMutant();
+	std::signal(signal, SIG_DFL);
+	std::raise(signal);
+}
+#ifdef TESTS_ADDRESS_SANITIZER
+extern "C" void __sanitizer_set_death_callback(void (*callback)(void));
+#endif
+
+static int Mutate(unsigned long start, unsigned long count, std::vector<File>& files) {
+#ifdef TESTS_ADDRESS_SANITIZER
+	__sanitizer_set_death_callback(ReportMutant);
+#else
+	std::signal(SIGSEGV, OnSignal);
+#endif
+	std::signal(SIGABRT, OnSignal);
+	std::signal(SIGFPE, OnSignal);
 	unsigned long parsed(0);
+	std::vector<std::vector<size_t> > entries;
+	for (size_t i=0; i<files.size(); ++i)
+		entries.push_back(FindEntries(files[i].data));
 	for (unsigned long i=0; i<count; ++i) {
-		Bytes& data(files[i % files.size()].data);
-		// half of the changes near the start, where the headers are, and the others where
-		// a real file, which is mostly image, has its metadata
+		g_mutant = start + i;
+		Random random(g_mutant);
+		const size_t index(g_mutant % files.size());
+		g_mutantFile = files[index].name.c_str();
+		Bytes& data(files[index].data);
 		std::vector<std::pair<size_t, uint8_t> > changes;
 		for (unsigned j=1+random()%8; j-- > 0; ) {
-			const size_t position(random() % std::min<size_t>(data.size(), random()%2 ? 256 : 64*1024));
+			// half of the changes in the format, count and value of an IFD entry, a quarter near
+			// the start, where the headers are, and a quarter where a real file, which is mostly
+			// image, has its metadata
+			const unsigned where(random() % 4);
+			size_t position(random());
+			if (where < 2 && !entries[index].empty()) {
+				position = entries[index][position % entries[index].size()];
+				// the format as often as all the rest
+				const unsigned field(random() % 20);
+				position += field < 10 ? 2 + field%2 : 2 + field%10;
+			} else {
+				position %= std::min<size_t>(data.size(), where == 2 ? 256 : 64*1024);
+			}
 			changes.push_back(std::make_pair(position, data[position]));
-			data[position] = random()%3 ? (uint8_t)random() : (uint8_t)0xff;
+			// a small number, as formats and most counts are, an extreme one, or any
+			const unsigned kind(random() % 3);
+			const uint8_t value((uint8_t)random());
+			data[position] = kind == 0 ? value % 20 : kind == 1 ? 0xff : value;
 		}
-		const size_t length(random()%4 == 0 ? random() % data.size() : data.size());
+		const bool isCut(random() % 4 == 0);
+		const size_t length(isCut ? random() % data.size() : data.size());
 		EXIFInfo info;
 		int ret;
 		if (length < 1024*1024) {
@@ -809,6 +894,7 @@ static int Mutate(unsigned long count, std::vector<File>& files) {
 		for (; !changes.empty(); changes.pop_back())
 			data[changes.back().first] = changes.back().second;
 	}
+	g_mutantFile = NULL;
 	std::printf("%lu corruptions of %u files, %lu still parsed\n", count, (unsigned)files.size(), parsed);
 	return 0;
 }
@@ -816,7 +902,13 @@ static int Mutate(unsigned long count, std::vector<File>& files) {
 int main(int argc, const char** argv) {
 	std::vector<File> files(MakeFiles());
 	if (argc >= 3 && std::string(argv[1]) == "--mutate") {
-		for (int i=3; i<argc; ++i) {
+		int i(3);
+		unsigned long start(0);
+		if (argc >= 5 && std::string(argv[3]) == "--start") {
+			start = std::strtoul(argv[4], NULL, 10);
+			i = 5;
+		}
+		for (; i<argc; ++i) {
 			std::ifstream stream(argv[i], std::ios::binary);
 			const File file = {argv[i], Bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>())};
 			if (file.data.empty()) {
@@ -825,7 +917,7 @@ int main(int argc, const char** argv) {
 			}
 			files.push_back(file);
 		}
-		return Mutate(std::strtoul(argv[2], NULL, 10), files);
+		return Mutate(start, std::strtoul(argv[2], NULL, 10), files);
 	}
 	g_verbose = argc == 2 && std::string(argv[1]) == "--verbose";
 	TestFormats(files);

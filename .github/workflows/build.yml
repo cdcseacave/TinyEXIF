@@ -89,7 +89,7 @@ jobs:
       - name: Run the tests and random corruptions of their files under ASan+UBSan
         run: |
           build-sanitize/TinyEXIFtests
-          build-sanitize/TinyEXIFtests --mutate 200000
+          build-sanitize/TinyEXIFtests --mutate 200000 Samples/fuzz/*.tif Samples/fuzz/*.jxl
 
   big-endian:
     # parse16()/parse32() decode by the byte order the TIFF header declares, so the
