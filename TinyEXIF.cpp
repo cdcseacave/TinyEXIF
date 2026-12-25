@@ -285,6 +285,10 @@ public:
 	// is fully attacker controlled and would wrap when added to the header start
 	uint64_t GetSubIFD() const { return (uint64_t)tiff_header_start + GetData(); }
 
+	// absolute offset of an array of SHORTs: up to two are stored in the entry itself, and
+	// more where it points to
+	uint64_t GetShortsOffset() const { return length <= 2 ? (uint64_t)offs + 8 : GetSubIFD(); }
+
 	bool IsShort() const { return format == 3; }
 	bool IsLong() const { return format == 4; }
 	bool IsRational() const { return format == 5 || format == 10; }
@@ -307,16 +311,10 @@ public:
 		val = parse8(buf + offs + 8);
 		return true;
 	}
-	bool Fetch(uint16_t& val) const {
-		if (!IsShort() || length == 0)
-			return false;
-		val = parse16(buf + offs + 8, alignIntel);
-		return true;
-	}
-	bool Fetch(uint16_t& val, uint32_t idx) const {
+	bool Fetch(uint16_t& val, uint32_t idx = 0) const {
 		if (!IsShort() || length <= idx)
 			return false;
-		const uint64_t offset = GetSubIFD() + (uint64_t)idx*2;
+		const uint64_t offset = GetShortsOffset() + (uint64_t)idx*2;
 		if (!InBounds(offset, 2))
 			return false;
 		val = parse16(buf + (size_t)offset, alignIntel);
@@ -611,7 +609,7 @@ bool EXIFInfo::SetFieldIf(FieldID id, bool fetched) {
 void EXIFInfo::parseIFDImage(EntryParser& parser, uint64_t& exif_sub_ifd_offset, uint64_t& gps_sub_ifd_offset) {
 	switch (parser.GetTag()) {
 	case 0x0102:
-		// Bits per sample
+		// Bits per sample: one value per channel, of which the first is taken
 		SetFieldIf(FIELD_ID_BitsPerSample, parser.Fetch(BitsPerSample));
 		break;
 
@@ -808,7 +806,7 @@ void EXIFInfo::parseIFDExif(EntryParser& parser) {
 			// fits the buffer before sizing the vector to match it, rather than
 			// resizing first and relying on the per-element Fetch() bounds check
 			const uint64_t dataSize = (uint64_t)parser.GetLength()*2;
-			if (dataSize <= UINT32_MAX && parser.InBounds(parser.GetSubIFD(), (uint32_t)dataSize)) {
+			if (dataSize <= UINT32_MAX && parser.InBounds(parser.GetShortsOffset(), (uint32_t)dataSize)) {
 				SubjectArea.resize(parser.GetLength());
 				for (uint32_t i=0; i<parser.GetLength(); ++i)
 					SetFieldIf(FIELD_ID_SubjectArea, parser.Fetch(SubjectArea[i], i));
@@ -1672,7 +1670,7 @@ private:
 				continue;
 			seenTags.set(tag);
 			uint16_t format(EntryParser::parse16(entry + 2, alignIntel));
-			uint64_t count(ParseOffset(entry + 4));
+			const uint64_t count(ParseOffset(entry + 4));
 			const uint32_t valueSize(FormatSize(format));
 			// the count is limited first, so that the size in bytes can not wrap
 			if (valueSize == 0 || count == 0 || count > MAX_BLOCK_SIZE)
@@ -1700,17 +1698,6 @@ private:
 				if (XMP.empty() && !isInlined && size <= MAX_XMP_SIZE && !ReadSource(source, ParseOffset(inlined), size, XMP))
 					XMP.clear();
 				continue;
-			case 0x0102:
-				// BitsPerSample: one value per channel, of which the parser takes the first
-				if (format == 3 && count > 1) {
-					if (isInlined)
-						value.assign(inlined, inlined + 2);
-					else
-					if (!ReadSource(source, ParseOffset(inlined), 2, value))
-						continue;
-					count = 1;
-				}
-				break;
 			case 0x8769:
 			case 0x8825: {
 				// the Exif and GPS sub-IFDs; inside another sub-IFD the pointers mean nothing.

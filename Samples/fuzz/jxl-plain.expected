@@ -1,6 +1,7 @@
 exit_code: 0
 CameraModel DJI - TEST-1
 Orientation 6
+BitsPerSample 8
 ExposureTime 0.002 s
 FNumber 0
 ExposureProgram 0

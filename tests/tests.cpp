@@ -455,6 +455,48 @@ static void TestTIFFPointers() {
 	}
 }
 
+// SHORTs are in the entry if they fit, two of them in a classic one and four in a BigTIFF, and
+// at its offset if not
+static void TestShortValues() {
+	EXIFInfo info;
+	for (int variant=0; variant<6; ++variant) {
+		const bool intel(variant%2 == 0), big(variant/2 == 1), jpeg(variant/2 == 2);
+		for (unsigned count=1; count<=5; ++count) {
+			const std::string name("shorts " + std::to_string(variant) + " " + std::to_string(count));
+			std::vector<uint64_t> bits, area;
+			for (unsigned i=0; i<count; ++i) {
+				bits.push_back(12 + i);
+				area.push_back(1001 + i);
+			}
+			TIFFBuilder tiff(intel, big);
+			TIFFBuilder::Tags exif, image;
+			exif.push_back(tiff.Integers(0x9214, 3, area));
+			const uint64_t exifIFD(tiff.AddIFD(exif));
+			image.push_back(tiff.Integers(0x0102, 3, bits));
+			image.push_back(tiff.Integer(0x8769, 4, exifIFD));
+			Bytes file(tiff.Finish(tiff.AddIFD(image)));
+			if (jpeg)
+				file = MakeJPEG(file);
+			CHECK(Parse(file, info, name) == PARSE_SUCCESS, name);
+			CHECK(info.HasField(FIELD_ID_BitsPerSample) && info.BitsPerSample == 12, name);
+			// 2 to 4 values are valid
+			const bool isValid(count >= 2 && count <= 4);
+			CHECK(info.HasField(FIELD_ID_SubjectArea) == isValid, name);
+			CHECK(isValid ? info.SubjectArea.size() == count && std::equal(area.begin(), area.end(), info.SubjectArea.begin()) : info.SubjectArea.empty(), name);
+		}
+		// three values past the end of the file are absent, not read from the entry
+		TIFFBuilder tiff(intel, false);
+		TIFFBuilder::Tags image;
+		for (unsigned i=0; i<2; ++i) {
+			const TIFFBuilder::Tag tag = {(uint16_t)(i ? 0x9214 : 0x0102), 3, 3, Number(60000, 4, intel)};
+			image.push_back(tag);
+		}
+		const Bytes file(tiff.Finish(tiff.AddIFD(image)));
+		CHECK(Parse(jpeg ? MakeJPEG(file) : file, info, "shorts outside") == PARSE_SUCCESS, "shorts outside");
+		CHECK(!info.HasField(FIELD_ID_BitsPerSample) && !info.HasField(FIELD_ID_SubjectArea) && info.SubjectArea.empty(), "shorts outside");
+	}
+}
+
 static void TestTIFFLimits() {
 	EXIFInfo info;
 	// thousands of pointers to the same IFD, or to the one holding them, are followed once
@@ -923,6 +965,7 @@ int main(int argc, const char** argv) {
 	TestFormats(files);
 	TestTIFF();
 	TestTIFFPointers();
+	TestShortValues();
 	TestTIFFLimits();
 	TestBlocks();
 	TestCompressed();

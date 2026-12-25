@@ -237,7 +237,7 @@ properties that fill the same field.
 | `SerialNumber` | BodySerialNumber (0xA431) | |
 | `Orientation` | Orientation (0x0112) | `tiff:Orientation` |
 | `XResolution`, `YResolution`, `ResolutionUnit` | 0x011A, 0x011B, 0x0128 | `tiff:XResolution`, `tiff:YResolution`, `tiff:ResolutionUnit` |
-| `BitsPerSample` | BitsPerSample (0x0102) | |
+| `BitsPerSample` | BitsPerSample (0x0102), of the first channel | |
 | `Software` | Software (0x0131) | |
 | `DateTime` | DateTime (0x0132), when the file was last changed | |
 | `DateTimeOriginal`, `DateTimeDigitized`, `SubSecTimeOriginal` | 0x9003, 0x9004, 0x9291 | |

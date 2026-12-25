@@ -55,6 +55,19 @@ this project uses [Semantic Versioning](https://semver.org/).
   | `GeoLocation.Altitude` | 706.247 (GPS IFD) | 706.25 (XMP) |
   | `GeoLocation.YawDegree` | -58.79999924 (MakerNote) | -58.8 (XMP) |
 
+### Fixed
+- **`BitsPerSample` and `SubjectArea` of existing JPEG files can change**, as SHORT
+  values were looked for in the wrong place: up to two are stored in the IFD entry
+  itself, and more at the offset it holds.
+  - `BitsPerSample` with three or more values, one per channel, was half of that
+    offset: a meaningless number, or 0. It is now the first value. Four samples
+    change to 8, from 854, from 230 and, in two, from 0.
+  - `SubjectArea` with two values, the center of the subject, was absent or read
+    from an unrelated place. It now has both.
+
+  The other SHORT fields hold a single value and only change in files that state
+  three or more for one.
+
 ### Security
 - **CPU-exhaustion DoS via the attributes of an XMP element (CWE-407):** TinyXML2
   compares every attribute with all the previous ones of its element. The 64 KB of

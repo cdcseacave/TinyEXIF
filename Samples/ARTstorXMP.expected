@@ -2,6 +2,7 @@ exit_code: 0
 ImageResolution 1200x790 pixels
 Orientation 1
 Resolution 72x72 (2)
+BitsPerSample 8
 Software Adobe Photoshop Elements 4.0.1 Macintosh
 DateTime 2009:04:06 14:48:31
 ExposureTime 0 s
