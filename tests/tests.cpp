@@ -431,8 +431,10 @@ static void TestTIFF() {
 	TIFFBuilder large(false, true);
 	large.data.resize(8*1024*1024, 0);
 	tags.assign(1, large.Ascii(0x010f, "Maker"));
-	tags.push_back(large.Raw(0x0111, 4, Bytes(4*50000)));
-	tags.back().count = 50000;
+	const uint16_t tables[] = {0x0111, 0x0117, 0x0140, 0x0144, 0x0145, 0x8649, 0x8773};
+	for (size_t i=0; i<sizeof(tables)/sizeof(tables[0]); ++i)
+		tags.push_back(large.Raw(tables[i], 1, Bytes(20000)));
+	tags.push_back(large.Raw(0xc000, 1, Bytes(200000))); // over the limit of any tag
 	const Bytes& data(large.Finish(large.AddIFD(tags)));
 	TestSource source(data);
 	CHECK(info.parseFrom(source) == PARSE_SUCCESS && info.Make == "Maker" && source.bytes < 1024, "large");

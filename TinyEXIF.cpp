@@ -1668,7 +1668,7 @@ public:
 private:
 	enum : uint32_t {
 		MAX_ENTRIES = 4096, // of an IFD; real ones have a few dozens
-		MAX_VALUE_SIZE = 64*1024, // of a tag, in bytes; the tables locating the image data can be larger
+		MAX_VALUE_SIZE = 64*1024, // of a tag, in bytes
 		MAX_MAKERNOTE_SIZE = 1024*1024,
 		MAX_BLOCK_SIZE = 16*1024*1024 // of all copied values, without the XMP
 	};
@@ -1720,6 +1720,15 @@ private:
 			case 0x0101:
 				if (isFirst && isSingle)
 					ImageHeight = ParseInteger(inlined, format);
+				continue;
+			case 0x0111: // StripOffsets
+			case 0x0117: // StripByteCounts
+			case 0x0140: // ColorMap
+			case 0x0144: // TileOffsets
+			case 0x0145: // TileByteCounts
+			case 0x8649: // Photoshop resources
+			case 0x8773: // ICC profile
+				// not parsed, and often large: not worth a read of the file
 				continue;
 			case 0x02bc:
 				// XMP: parsed on its own, after the block, for the precedence between the two
