@@ -614,6 +614,22 @@ static void TestJXLBoxes() {
 	partial[8] = 0xff; // the entries of the Exif IFD, which do not fit
 	const Bytes corrupt(EXIFBox(partial)), brob(MakeBrob("Exif", exif));
 	CHECK(Parse(MakeJXL({MakeBox("Exif", corrupt)}), info, "corrupt box") == PARSE_CORRUPT_DATA, "corrupt box");
+	CHECK(info.Fields == FIELD_NA && info.GetFields().empty() && info.Make.empty() && info.Software.empty(), "corrupt box");
+#ifndef TINYEXIF_NO_XMP_SUPPORT
+	// the same with an XMP packet in the corrupt box, which must not replace the one of the file
+	const std::string roll("<rdf:Description rdf:about='DJI Meta Data' drone-dji:GimbalRollDegree=");
+	TIFFBuilder packet(true, false);
+	const TIFFBuilder::Tags withXMP = {packet.Ascii(0x010f, "Other camera"), packet.Raw(0x02bc, 7, Text(XMP(roll + "'1'/>"))), packet.Integer(0x8769, 4, 8)};
+	partial = packet.Finish(packet.AddIFD(withXMP));
+	partial[9] = 0xff;
+	const Bytes corrupts[] = {corrupt, EXIFBox(partial)}, xml(MakeBox("xml ", Text(XMP(roll + "'2' tiff:Orientation='6'/>"))));
+	for (int i=0; i<2; ++i) {
+		const Bytes box(MakeBox("Exif", corrupts[i]));
+		CHECK(Parse(MakeJXL({box}), info, "corrupt alone") == PARSE_CORRUPT_DATA && info.Fields == FIELD_NA && info.GetFields().empty(), "corrupt alone");
+		CHECK(Parse(MakeJXL({box, xml}), info, "corrupt and xml") == PARSE_SUCCESS && info.Fields == FIELD_XMP, "corrupt and xml");
+		CHECK(info.Make.empty() && info.Software.empty() && info.Orientation == 6 && Near(info.GeoLocation.RollDegree, 2), "corrupt and xml");
+	}
+#endif // TINYEXIF_NO_XMP_SUPPORT
 	for (unsigned before=0; before<9; ++before) {
 		std::vector<Bytes> boxes(before, MakeBox("Exif", corrupt));
 		boxes.push_back(MakeBox("Exif", exif));

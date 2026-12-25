@@ -1882,12 +1882,14 @@ int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor
 	std::vector<uint8_t> data;
 	bool isCompressed(false);
 	for (const Box& box: exifs) {
-		if (error != PARSE_ABSENT_DATA)
-			clear(); // what the previous box gave before it turned out to be corrupt
 		int ret(box.Read(source, MAX_EXIF_SIZE, decompressor, userData, data));
-		if (ret == PARSE_SUCCESS && (ret=parseFromEXIFBox(data.data(), (unsigned)data.size())) == PARSE_SUCCESS) {
-			Fields |= FIELD_EXIF;
-			break;
+		if (ret == PARSE_SUCCESS) {
+			ret = parseFromEXIFBox(data.data(), (unsigned)data.size());
+			if (ret == PARSE_SUCCESS) {
+				Fields |= FIELD_EXIF;
+				break;
+			}
+			clear(); // what the box gave before it turned out to be corrupt
 		}
 		setError(ret);
 		if (ret == PARSE_COMPRESSED_DATA)
