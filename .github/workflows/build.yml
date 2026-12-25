@@ -79,6 +79,10 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined,float-cast-overflow"
       - name: Build
         run: cmake --build build-sanitize -j2
+      - name: Check that make_samples.py reproduces the committed samples
+        run: |
+          python3 Samples/fuzz/make_samples.py
+          test -z "$(git status --porcelain -- Samples)" || { git status -- Samples; exit 1; }
       - name: Run the corpus regression runner under ASan+UBSan
         # This runs the demo across every file under Samples/ (including Samples/fuzz/'s
         # crafted regression inputs) and compares output against the checked-in baselines,
