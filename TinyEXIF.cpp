@@ -1370,7 +1370,11 @@ int EXIFInfo::parseFrom(const uint8_t* buf, unsigned len, EXIFDecompressor decom
 		const uint8_t* const buf;
 		const unsigned len;
 	};
-	if (buf == NULL || DetectFormat(buf, len) == FORMAT_JPEG) {
+	if (buf == NULL) {
+		clear();
+		return PARSE_INVALID_JPEG;
+	}
+	if (DetectFormat(buf, len) == FORMAT_JPEG) {
 		EXIFStreamBuffer stream(buf, len);
 		return parseFrom(stream);
 	}
@@ -2195,6 +2199,8 @@ int EXIFInfo::parseFromXMPSegment(const uint8_t* buf, unsigned len) {
 	return parseFromXMPSegmentXML((const char*)(buf + offs), len - offs);
 }
 int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
+	if (!szXML || len == 0)
+		return PARSE_ABSENT_DATA;
 	// Skip xpacket end section so that tinyxml2 lib parses the section correctly.
 	const char* szEnd(Tools::strrnstr(szXML, "<?xpacket end=", len));
 	if (szEnd != NULL)

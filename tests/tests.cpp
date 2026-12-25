@@ -386,7 +386,15 @@ static void TestFormats(const std::vector<File>& files) {
 	}
 	// neither too short nor unknown files are taken for one of the formats
 	EXIFInfo info;
-	CHECK(info.parseFrom((const uint8_t*)NULL, 0) == PARSE_INVALID_JPEG, "null");
+	for (unsigned length=0; length<=100; length+=20) {
+		info.Make = "Maker";
+		CHECK(info.parseFrom((const uint8_t*)NULL, length) == PARSE_INVALID_JPEG && info.Make.empty(), "null");
+		CHECK(info.parseFromTIFFBlock(NULL, length) == PARSE_ABSENT_DATA && info.parseFromEXIFBox(NULL, length) == PARSE_ABSENT_DATA, "null");
+		CHECK(info.parseFromEXIFSegment(NULL, length) == PARSE_ABSENT_DATA, "null");
+#ifndef TINYEXIF_NO_XMP_SUPPORT
+		CHECK(info.parseFromXMPSegment(NULL, length) == PARSE_ABSENT_DATA && info.parseFromXMPSegmentXML(NULL, length) == PARSE_ABSENT_DATA, "null");
+#endif // TINYEXIF_NO_XMP_SUPPORT
+	}
 	CHECK(Parse(Bytes(), info, "empty") == PARSE_INVALID_JPEG, "empty");
 	CHECK(Parse(Text("II"), info, "short") == PARSE_INVALID_JPEG, "short");
 	CHECK(Parse(Text("MMMMMMMMMMMMMMMM"), info, "text") == PARSE_INVALID_JPEG, "text");

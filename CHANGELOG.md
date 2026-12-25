@@ -71,6 +71,8 @@ this project uses [Semantic Versioning](https://semver.org/).
 - A JPEG read from an `std::istream` that can not seek, as a pipe, was invalid if
   it had anything in front of the EXIF, as nearly all have, since skipping it
   took a seek. It is now skipped by reading it.
+- `parseFromXMPSegmentXML()` with a null pointer and a length other than 0
+  crashed; it now returns `PARSE_ABSENT_DATA`.
 
 ### Security
 - **CPU-exhaustion DoS via the attributes of an XMP element (CWE-407):** TinyXML2
