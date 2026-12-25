@@ -3,10 +3,10 @@
 ## Introduction
 
 TinyEXIF is a tiny, lightweight C++11 library for parsing the metadata inside JPEG, TIFF and
-JPEG XL files: EXIF, XMP, and the Multi-Picture Format index. EXIF parsing needs no third party dependency; XMP
-parsing needs the [TinyXML2](https://github.com/leethomason/tinyxml2) library. To use it, copy
-the two source files into your project, or build it with CMake, and pass the image file to the
-`EXIFInfo` class. Besides the common camera metadata (make and model, resolution, timestamps,
+JPEG XL files: EXIF, XMP, and the Multi-Picture Format index. EXIF parsing needs no third party
+dependency; XMP parsing needs the [TinyXML2](https://github.com/leethomason/tinyxml2) library. To
+use it, copy the two source files into your project, or build it with CMake, and pass the image file
+to the `EXIFInfo` class. Besides the common camera metadata (make and model, resolution, timestamps,
 exposure, lens and GPS), it reads drone, spherical panorama and motion photo metadata. It is easy
 to extend with any missing EXIF or XMP field.
 
@@ -16,12 +16,13 @@ to extend with any missing EXIF or XMP field.
 - **Inputs**: a `std::istream`, of which the image data is not read; a memory buffer; your own
   `EXIFStream` or `EXIFSource` implementation; or a lone EXIF or XMP block, such as a HEIF or AVIF
   decoder returns.
+- **Compressed metadata**: the Brotli boxes of JPEG XL, through a decoder of your choice.
 - **EXIF**: image, camera, exposure, lens and GPS tags from IFD0, the Exif IFD and the GPS IFD, in
   either byte order, on little- and big-endian CPUs alike.
 - **XMP** (optional): the `tiff:` image fields; DJI drone metadata (altitude, gimbal angles, flight
   speed, camera calibration, lens distortion); senseFly, Sentera and Parrot camera angles; Google
-  spherical panoramas (`GPano:`) and motion photos (`GCamera:`). XMP stored inside the EXIF segment
-  is read too.
+  spherical panoramas (`GPano:`) and motion photos (`GCamera:`). XMP stored inside the EXIF block is
+  read too.
 - **DJI MakerNote**: flight speed and camera angles, in whichever byte order the file stores them.
 - **Multi-Picture Format (MPF)**: locates the images stored after the main one, such as the preview
   of a panorama, the second view of a stereo image, or an HDR gain map.
@@ -77,6 +78,16 @@ See `main.cpp` for a demo that prints every field.
 
 ## Reading an image
 
+The first bytes of the file tell its format, whatever its name:
+
+| Format | Read | Not read |
+| --- | --- | --- |
+| JPEG | the EXIF and XMP segments, the MPF index | extended XMP; the images listed by the index |
+| TIFF, BigTIFF | the first IFD, its Exif and GPS IFDs, its XMP | the other pages, the generic SubIFDs |
+| JPEG XL container | the EXIF and XMP boxes, compressed ones [with your decoder](#jpeg-xl) | the other boxes |
+| JPEG XL bare codestream | nothing, as it can hold no metadata | |
+| HEIF, AVIF | nothing from the file; the [blocks a decoder extracts](#metadata-blocks) are | the container |
+
 `EXIFInfo` parses from its constructor, or from `parseFrom()` on an existing object, which also
 returns how it went:
 
@@ -94,6 +105,9 @@ returns how it went:
 		std::cout << "EXIF " << ((info.Fields & TinyEXIF::FIELD_EXIF) ? "found" : "missing") << "\n";
 ```
 
+A stream that can not seek, such as a pipe, is good enough for a JPEG; the other formats need one
+that can. `Fields` tells which metadata was found: `FIELD_EXIF`, `FIELD_XMP`, or both (`FIELD_ALL`).
+
 | Return code | Meaning |
 | --- | --- |
 | `PARSE_SUCCESS` | EXIF and/or XMP were found and parsed |
@@ -107,23 +121,17 @@ returns how it went:
 ### JPEG
 
 Once a segment was parsed, an error in a later one still returns `PARSE_SUCCESS` with what was
-found, and a malformed MPF index only leaves `MPImages` empty. `Fields` tells which segments were
-found: `FIELD_EXIF`, `FIELD_XMP`, or both (`FIELD_ALL`).
+found, and a malformed MPF index only leaves `MPImages` empty.
 
-The scan reads every segment up to the image data: the APP1 EXIF and XMP segments and the APP2
-MPF index. Once it has found an EXIF and an XMP segment, any further one is skipped. Where both
-carry a value for the same field, the segment parsed last wins, with two exceptions that only fill
-in a missing value: the XMP `tiff:` fields, and the DJI flight speed from XMP, which the binary
-MakerNote overrides.
-
-In every format, all the `rdf:Description` elements of an XMP packet are read. A property found in
-several is taken from the first where its value is valid.
+The scan reads the APP1 EXIF and XMP segments and the APP2 MPF index, up to the image data, and
+skips the others. Once it has found an EXIF and an XMP segment, any further one is skipped too.
 
 ### TIFF
 
 In a TIFF the EXIF tags are those of the file itself. The first IFD is read, with its Exif and GPS
-sub-IFDs and its XMP (tag 700), wherever they are in the file. The other pages of a multi-page file
-and the generic SubIFDs (tag 330) are not. BigTIFF, with its 64-bit offsets, works the same.
+sub-IFDs and its XMP (tag 700), wherever they are in the file, and nothing of the image. The other
+pages of a multi-page file and the generic SubIFDs (tag 330) are not. BigTIFF, with its 64-bit
+offsets, works the same.
 `ImageWidth` and `ImageHeight` fall back to the size of the image (tags 0x0100 and 0x0101), unless
 the first IFD only holds a reduced version of it. Raw formats that are TIFF files, such as DNG,
 follow the same rules.
@@ -131,9 +139,9 @@ follow the same rules.
 ### JPEG XL
 
 The EXIF and XMP boxes of the container are read, before or after the image; of several, the first
-that can be parsed. They can be compressed
-with Brotli, and `cjxl` compresses them by default. TinyEXIF does not include a decoder, so pass
-`parseFrom()` a function that calls yours:
+that can be parsed. They can be compressed with Brotli, and `cjxl` compresses them by default.
+TinyEXIF does not include a decoder, so pass `parseFrom()` a function that calls yours, an
+`EXIFDecompressor`. This one is for libbrotlidec:
 
 ```cpp
 #include <brotli/decode.h>
@@ -154,18 +162,21 @@ static bool DecompressBrotli(const uint8_t* data, size_t length, std::vector<uin
 	return result == BROTLI_DECODER_RESULT_SUCCESS && output.size() <= maxLength;
 }
 
+	// the last argument is passed on to the function
 	info.parseFrom(file, DecompressBrotli, NULL);
 ```
 
 The function is called from inside `parseFrom()`, on the same thread, once for each compressed box
 that is tried. `data` is only valid during the call, and `output`, empty at first, belongs to the
 library. `maxLength` is at most 16 MiB for EXIF and 1 MiB for XMP, which all the XMP boxes of a file
-share; stop there, as a small box can expand to gigabytes. An exception it throws reaches the caller of `parseFrom()`, with nothing leaked and the
-object only partly filled. If you parse files in parallel with one function, it must be thread-safe.
+share; stop there, as a small box can expand to gigabytes. An exception it throws reaches the caller
+of `parseFrom()`, with nothing leaked and the object only partly filled. If you parse files in
+parallel with one function, it must be thread-safe.
 
 Without it, compressed metadata is never dropped silently: `parseFrom()` returns
 `PARSE_COMPRESSED_DATA` if there is no other, and in any case `HasField()` reports
-`FIELD_ID_CompressedEXIF` and `FIELD_ID_CompressedXMP`.
+`FIELD_ID_CompressedEXIF` and `FIELD_ID_CompressedXMP`, which stand for metadata that was not parsed
+rather than for a field.
 
 ### HEIF and AVIF
 
@@ -173,11 +184,28 @@ These containers are not read: `parseFrom()` returns `PARSE_INVALID_JPEG`. Extra
 items with your decoder, e.g. libheif, and give them to `parseFromEXIFBox()` and
 `parseFromXMPSegmentXML()`; see [Metadata blocks](#metadata-blocks).
 
+### EXIF and XMP together
+
+All the `rdf:Description` elements of an XMP packet are read. A property found in several is taken
+from the first where its value is valid.
+
+In a TIFF and a JPEG XL the EXIF is parsed first and the XMP after it, wherever they are in the file;
+in a JPEG, in the order of the segments. Where both carry a value for the same field, the one parsed
+last wins, with two exceptions that only fill in a missing value: the XMP `tiff:` fields, and the DJI
+flight speed from XMP, which the binary MakerNote overrides. XMP inside the EXIF block of a JPEG or a
+JPEG XL (tag 700, of type BYTE or UNDEFINED) takes the place of the XMP segments or boxes after it.
+
 ### Orientation
 
 `Orientation` is reported as stored, for every format. Whether the pixels still have to be turned
-depends on the decoder. Most JPEG decoders leave that to you, while many TIFF decoders apply the tag
-themselves. A JPEG XL decoder applies the orientation of the codestream, and the tag must be ignored.
+depends on the format and on the decoder:
+
+| Format | Turn the pixels? |
+| --- | --- |
+| JPEG | yes: most decoders leave it to you |
+| TIFF | check your decoder: many apply the tag themselves |
+| JPEG XL | no: the decoder applies the orientation of the codestream, and the tag must be ignored |
+| HEIF, AVIF | no: the decoder applies the rotation of the container, and the tag must be ignored |
 
 ### Other sources
 
@@ -193,14 +221,28 @@ public:
 };
 ```
 
-To read any of the formats, implement `EXIFSource`, which reads at any position:
+To read any of the formats, implement `EXIFSource`, which reads at any position. For example, from a
+memory-mapped file, which can be larger than the 4 GB `parseFrom(data, length)` takes:
 
 ```cpp
-class MySource : public TinyEXIF::EXIFSource {
+class MappedFile : public TinyEXIF::EXIFSource {
 public:
-	uint64_t GetSize() const override;                                      // size of the file
-	bool Read(uint64_t offset, uint8_t* data, unsigned length) override;    // copy length bytes at offset; false if it fails
+	MappedFile(const uint8_t* begin, uint64_t size) : begin(begin), size(size) {}
+	uint64_t GetSize() const override {
+		return size;
+	}
+	// copy length bytes at offset, always inside the size above; false if it fails
+	bool Read(uint64_t offset, uint8_t* data, unsigned length) override {
+		std::copy(begin + offset, begin + offset + length, data);
+		return true;
+	}
+private:
+	const uint8_t* const begin;
+	const uint64_t size;
 };
+
+	MappedFile source(mapping, mappingSize);
+	info.parseFrom(source); // or, for JPEG XL, parseFrom(source, DecompressBrotli, NULL)
 ```
 
 ### Metadata blocks
@@ -218,6 +260,40 @@ If you already have the metadata without the file around it, use:
 They add to what the object already holds, so call `clear()` first for a fresh result, and parse
 the EXIF before the XMP, as the drone tags to read depend on the camera maker. Their return
 code tells what was found; `Fields` is only complete after `parseFrom()`.
+
+```cpp
+	// the content of the eXIf chunk of a PNG, as libpng returns it
+	info.clear();
+	if (info.parseFromTIFFBlock(block, blockLength) == TinyEXIF::PARSE_SUCCESS)
+		std::cout << "focal length " << info.FocalLength << " mm\n";
+```
+
+With libheif, for HEIF and AVIF:
+
+```cpp
+#include <libheif/heif.h>
+
+static void ParseHEIF(const heif_image_handle* handle, TinyEXIF::EXIFInfo& info) {
+	std::vector<heif_item_id> ids(heif_image_handle_get_number_of_metadata_blocks(handle, NULL));
+	heif_image_handle_get_list_of_metadata_block_IDs(handle, NULL, ids.data(), (int)ids.size());
+	info.clear();
+	for (int pass = 0; pass < 2; ++pass) { // the EXIF, then the XMP
+		for (heif_item_id id: ids) {
+			const std::string type(heif_image_handle_get_metadata_type(handle, id));
+			const std::string content(heif_image_handle_get_metadata_content_type(handle, id));
+			if (pass == 0 ? type != "Exif" : content != "application/rdf+xml")
+				continue;
+			std::vector<uint8_t> data(heif_image_handle_get_metadata_size(handle, id));
+			if (heif_image_handle_get_metadata(handle, id, data.data()).code != heif_error_Ok)
+				continue;
+			if (pass == 0)
+				info.parseFromEXIFBox(data.data(), (unsigned)data.size());
+			else
+				info.parseFromXMPSegmentXML((const char*)data.data(), (unsigned)data.size());
+		}
+	}
+}
+```
 
 ## Supported metadata
 
@@ -356,21 +432,13 @@ successfully, from EXIF or from XMP; a tag that is present but malformed does no
 That includes any floating point value that is NaN or infinite, or converts to one, so every
 floating point field holds a finite number or is absent.
 
-Before 1.1.0, the only way to tell was a sentinel value, and those remain: several fields start
+Some fields also have a sentinel value to tell: several start
 out as `DBL_MAX` or `UINT32_MAX` rather than 0, and these accessors test for them, or for 0:
 `GeoLocation.hasLatLon()`, `hasAltitude()`, `hasRelativeAltitude()`, `hasOrientation()`,
 `hasSpeed()`, `hasAccuracy()`; `Calibration.hasCalibration()`; `Distortion.hasDewarpFlag()`,
 `hasDistortion()`; and `GPano.hasPoseHeadingDegrees()` and the other `GPano.hasXxx()`.
 
 Run the demo with `TinyEXIFdemo <image_file> --fields` to print the list for a file.
-
-This API was added in 1.1.0 and can be feature-gated with the `TINYEXIF_VERSION` macro:
-
-```cpp
-	#if TINYEXIF_VERSION >= 10100
-	// TinyEXIF::EXIFInfo::HasField() is available
-	#endif
-```
 
 ## Images stored after the main one
 
@@ -420,13 +488,22 @@ TinyEXIF is written to parse files that it did not create:
   stripped in EXIF ASCII fields) and are never silently altered. Callers writing them to terminals
   or line-oriented logs should escape control characters, escape sequences, and newlines to prevent
   ANSI escape injection (CWE-150) or log forging (CWE-117); `main.cpp` demonstrates safe escaping.
-- Of a TIFF or JPEG XL, at most 16 MiB are read for an EXIF block, whatever the sizes the file
-  states, and at most 4096 tags per IFD and 65536 boxes are looked at.
-- An XMP packet is parsed only if it has at most 1 MiB, 65536 XML nodes, and 512 attributes in any
-  element; an XMP tag inside an EXIF block, at most 64 KiB, as in a JPEG. TinyXML2 takes a time
-  quadratic in the attributes of an element, and memory many times the size of the packet; within
-  these limits the worst packet known takes a fraction of a second and a few tens of MB. A packet
-  over them, far from what cameras write, is reported as absent.
+- The memory and the time a file can take are bounded by these limits, all far from what cameras
+  write; what is over them is not read:
+
+  | Limit | Value |
+  | --- | --- |
+  | TIFF: tags in an IFD | 4096 |
+  | TIFF: size of a tag, and of the MakerNote | 64 KiB, 1 MiB |
+  | EXIF of a TIFF or a JPEG XL, decompressed | 16 MiB |
+  | JPEG XL: boxes looked at; EXIF boxes and XMP boxes tried | 65536; 8 of each |
+  | XMP packet, or all the XMP boxes tried of a JPEG XL together | 1 MiB |
+  | XMP packet: XML nodes, and attributes of an element | 65536, 512 |
+  | XMP inside the EXIF block of a JPEG or a JPEG XL, or a block you pass | 64 KiB |
+
+  The last limits are there because TinyXML2 takes a time quadratic in the attributes of an element,
+  and memory many times the size of the packet; within them the worst packet known takes a fraction
+  of a second and a few tens of MB.
 - The work is bounded in every other respect too: duplicate tags within each IFD are filtered in
   $O(1)$ (first occurrence wins), so XMP is parsed at most twice per EXIF block and never again once
   it succeeds, and multi-segment scans skip redundant metadata segments without re-parsing.
@@ -473,14 +550,18 @@ On Windows, a program using TinyEXIF as a DLL needs `TINYEXIF_IMPORT` defined, w
 target does for you.
 
 **Version.** `TINYEXIF_VERSION_STRING` (`"1.3.0"`) and `TINYEXIF_VERSION`
-(major × 10000 + minor × 100 + patch, so `10300`) gate features added in later versions.
+(major × 10000 + minor × 100 + patch, so `10300`) tell which features are available:
 
-**Binary compatibility.** 1.2.0 adds members to `EXIFInfo` and requires consumers to rebuild
-with the new header. The shared library uses ABI version 2 (`libTinyEXIF.so.2` on Linux,
-`libTinyEXIF.2.dylib` on macOS, `TinyEXIF-2.dll` with MSVC on Windows) to keep older binaries from
-loading an incompatible layout. The CMake target remains `TinyEXIF::TinyEXIF`.
-1.3.0 only adds functions and classes, so it keeps ABI version 2 and programs built with 1.2.x
-work with it.
+```cpp
+	#if TINYEXIF_VERSION >= 10300
+	// parseFrom() reads TIFF and JPEG XL files; HasField() needs 10100, MPImages 10200
+	#endif
+```
+
+**Binary compatibility.** The shared library has ABI version 2 (`libTinyEXIF.so.2` on Linux,
+`libTinyEXIF.2.dylib` on macOS, `TinyEXIF-2.dll` with MSVC on Windows). Programs built with the
+header of 1.2.0 or later work with it; those built with an older one must be rebuilt, as
+`EXIFInfo` has a different layout.
 
 ## Testing
 
