@@ -1759,10 +1759,17 @@ private:
 	uint64_t ParseOffset(const uint8_t* buf) const {
 		return bigTIFF ? EntryParser::parse64(buf, alignIntel) : EntryParser::parse32(buf, alignIntel);
 	}
-	// the first SHORT or LONG of a value stored in its entry, which the caller checks; 0 for
-	// any other format
+	// the first SHORT, LONG or, in a BigTIFF, LONG8 of a value stored in its entry, which the
+	// caller checks; 0 for any other format, and for a number over 32 bits
 	uint32_t ParseInteger(const uint8_t* buf, uint16_t format) const {
-		return format == 3 ? EntryParser::parse16(buf, alignIntel) : format == 4 ? EntryParser::parse32(buf, alignIntel) : 0;
+		switch (format) {
+		case 3: return EntryParser::parse16(buf, alignIntel);
+		case 4: return EntryParser::parse32(buf, alignIntel);
+		case 16: {
+			const uint64_t value(EntryParser::parse64(buf, alignIntel));
+			return value <= UINT32_MAX ? (uint32_t)value : 0; }
+		}
+		return 0;
 	}
 	// Add zeros at the end of the block, at an even offset as TIFF wants, and return it
 	size_t Append(size_t size) {

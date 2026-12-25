@@ -420,6 +420,18 @@ static void TestTIFFPointers() {
 			}
 		}
 	}
+	// the size of the image as LONG8, which only a BigTIFF can hold in an entry
+	for (int variant=0; variant<4; ++variant) {
+		const bool big(variant >= 2);
+		TIFFBuilder tiff(variant%2 == 0, big);
+		TIFFBuilder::Tags tags;
+		tags.push_back(tiff.Integer(0x0100, 16, 640));
+		tags.push_back(tiff.Integer(0x0101, 16, 480));
+		CHECK(Parse(tiff.Finish(tiff.AddIFD(tags)), info, "LONG8") == PARSE_SUCCESS, "LONG8");
+		CHECK(info.ImageWidth == (big ? 640u : 0u) && info.ImageHeight == (big ? 480u : 0u), "LONG8");
+		tags[0] = tiff.Integer(0x0100, 16, (1ull << 32) + 640);
+		CHECK(Parse(tiff.Finish(tiff.AddIFD(tags)), info, "over 32 bits") == PARSE_SUCCESS && info.ImageWidth == 0, "over 32 bits");
+	}
 	// two LONGs do not fit in a classic entry, which holds their offset, not the first of them
 	for (int big=0; big<2; ++big) {
 		TIFFBuilder tiff(true, big != 0);
