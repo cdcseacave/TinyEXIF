@@ -127,7 +127,8 @@ follow the same rules.
 
 ### JPEG XL
 
-The EXIF and XMP boxes of the container are read, before or after the image. They can be compressed
+The EXIF and XMP boxes of the container are read, before or after the image; of several, the first
+that can be parsed. They can be compressed
 with Brotli, and `cjxl` compresses them by default. TinyEXIF does not include a decoder, so pass
 `parseFrom()` a function that calls yours:
 

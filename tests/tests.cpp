@@ -541,6 +541,32 @@ static void TestJXLBoxes() {
 		Append(flood, MakeBox("free", Bytes()));
 	TestSource source(flood);
 	CHECK(info.parseFrom(source) == PARSE_ABSENT_DATA && source.reads < 70000, "flood");
+	// the first EXIF box that can be parsed is used, without anything of the ones before it
+	TIFFBuilder half(true, false);
+	const TIFFBuilder::Tags other = {half.Ascii(0x010f, "Other camera"), half.Ascii(0x0131, "Software"), half.Integer(0x8769, 4, 8)};
+	Bytes partial(half.Finish(half.AddIFD(other)));
+	partial.resize(partial.size() + 2);
+	partial[8] = 0xff; // the entries of the Exif IFD, which do not fit
+	const Bytes corrupt(EXIFBox(partial)), brob(MakeBrob("Exif", exif));
+	CHECK(Parse(MakeJXL({MakeBox("Exif", corrupt)}), info, "corrupt box") == PARSE_CORRUPT_DATA, "corrupt box");
+	for (unsigned before=0; before<9; ++before) {
+		std::vector<Bytes> boxes(before, MakeBox("Exif", corrupt));
+		boxes.push_back(MakeBox("Exif", exif));
+		boxes.push_back(MakeBox("Exif", corrupt));
+		const int ret(Parse(MakeJXL(boxes), info, "corrupt boxes"));
+		CHECK(ret == (before < 8 ? PARSE_SUCCESS : PARSE_CORRUPT_DATA), "corrupt boxes");
+		if (ret == PARSE_SUCCESS) {
+			CheckCamera(info, false, "corrupt boxes");
+			CHECK(info.Software.empty(), "corrupt boxes");
+		}
+	}
+	CHECK(Parse(MakeJXL({brob, MakeBox("Exif", exif)}), info, "after compressed", NULL) == PARSE_SUCCESS, "after compressed");
+	CheckCamera(info, false, "after compressed");
+	CHECK(info.HasField(FIELD_ID_CompressedEXIF), "after compressed");
+	for (int order=0; order<2; ++order) {
+		const Bytes file(order ? MakeJXL({brob, MakeBox("Exif", corrupt)}) : MakeJXL({MakeBox("Exif", corrupt), brob}));
+		CHECK(Parse(file, info, "only compressed", NULL) == PARSE_COMPRESSED_DATA && info.HasField(FIELD_ID_CompressedEXIF), "only compressed");
+	}
 	// a metadata box over the size limit is not read
 	const Bytes large(MakeJXL({MakeBox("xml ", Bytes(1024*1024+1, ' ')), MakeBox("Exif", Bytes(16*1024*1024+1))}));
 	TestSource largeSource(large);

@@ -1818,7 +1818,7 @@ int EXIFInfo::parseFromTIFFFile(EXIFSource& source) {
 //
 int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor, void* userData) {
 	const unsigned MAX_BOXES = 65536; // an image can be split in many
-	const unsigned MAX_XML_BOXES = 8; // tried until one is XMP
+	const unsigned MAX_METADATA_BOXES = 8; // of each type; tried until one can be parsed
 	const uint32_t MAX_EXIF_SIZE = 16*1024*1024; // of an EXIF box, both compressed and not
 	struct Box {
 		uint64_t offset, size; // of the content
@@ -1870,25 +1870,36 @@ int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor
 			box.size -= 4;
 			box.compressed = true;
 		}
-		if (type == 0x45786966 && exifs.empty()) // "Exif"
+		if (type == 0x45786966 && exifs.size() < MAX_METADATA_BOXES) // "Exif"
 			exifs.push_back(box);
 		else
-		if (type == 0x786d6c20 && xmls.size() < MAX_XML_BOXES) // "xml "
+		if (type == 0x786d6c20 && xmls.size() < MAX_METADATA_BOXES) // "xml "
 			xmls.push_back(box);
 		position += size;
 	}
 
 	// the EXIF first, wherever it is, as the XMP parser needs the camera maker
 	int error(PARSE_ABSENT_DATA);
-	std::vector<uint8_t> data;
-	for (const Box& box: exifs) {
-		int ret(box.Read(source, MAX_EXIF_SIZE, decompressor, userData, data));
-		if (ret == PARSE_SUCCESS && (ret=parseFromEXIFBox(data.data(), (unsigned)data.size())) == PARSE_SUCCESS)
-			Fields |= FIELD_EXIF;
-		else
+	const auto setError = [&error](int ret) {
+		// that a decompressor is missing matters the most, as the caller can do something about it
+		if (error == PARSE_ABSENT_DATA || ret == PARSE_COMPRESSED_DATA)
 			error = ret;
-		SetFieldIf(FIELD_ID_CompressedEXIF, ret == PARSE_COMPRESSED_DATA);
+	};
+	std::vector<uint8_t> data;
+	bool isCompressed(false);
+	for (const Box& box: exifs) {
+		if (error != PARSE_ABSENT_DATA)
+			clear(); // what the previous box gave before it turned out to be corrupt
+		int ret(box.Read(source, MAX_EXIF_SIZE, decompressor, userData, data));
+		if (ret == PARSE_SUCCESS && (ret=parseFromEXIFBox(data.data(), (unsigned)data.size())) == PARSE_SUCCESS) {
+			Fields |= FIELD_EXIF;
+			break;
+		}
+		setError(ret);
+		if (ret == PARSE_COMPRESSED_DATA)
+			isCompressed = true;
 	}
+	SetFieldIf(FIELD_ID_CompressedEXIF, isCompressed);
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 	uint32_t maxSize(MAX_XMP_SIZE); // of all the boxes tried, so that several take no longer than one
 	for (const Box& box: xmls) {
@@ -1900,8 +1911,7 @@ int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor
 		if (ret == PARSE_SUCCESS && (ret=parseFromXMPSegmentXML((const char*)data.data(), (unsigned)data.size())) == PARSE_SUCCESS)
 			Fields |= FIELD_XMP;
 		else
-		if (error == PARSE_ABSENT_DATA)
-			error = ret;
+			setError(ret);
 		SetFieldIf(FIELD_ID_CompressedXMP, ret == PARSE_COMPRESSED_DATA);
 	}
 #endif // TINYEXIF_NO_XMP_SUPPORT
