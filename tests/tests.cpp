@@ -533,6 +533,43 @@ static void TestShortValues() {
 	}
 }
 
+// The same for the fields of a single value, if a file states more: the first is the one read
+static void TestExtraValues() {
+	EXIFInfo info;
+	for (int intel=0; intel<2; ++intel)
+		for (unsigned count=1; count<=6; ++count)
+			for (int isOutside=0; isOutside<2; ++isOutside) {
+				const std::string name("values " + std::to_string(count) + (isOutside ? " outside" : ""));
+				TIFFBuilder tiff(intel != 0, false);
+				// entries that point past the end of the file, unless the values are in them
+				const auto outside = [&](TIFFBuilder::Tag tag) {
+					if (isOutside && tag.value.size() > 4)
+						tag.value = Number(60000, 4, tiff.intel);
+					return tag;
+				};
+				std::vector<uint64_t> widths, floats;
+				for (unsigned i=0; i<count; ++i) {
+					widths.push_back(1001 + i);
+					floats.push_back(i ? 0x40000000 : 0x3fc00000); // 1.5, then 2
+				}
+				Bytes refs(count, 7);
+				refs[0] = 1;
+				TIFFBuilder::Tag speed(tiff.Integers(3, 4, floats));
+				speed.format = 11;
+				// the MakerNote of a DJI: an IFD, whose offsets count from the start of the EXIF
+				const size_t noteIFD((size_t)tiff.AddIFD({tiff.Ascii(1, "DJI"), outside(speed)}));
+				const Bytes note(tiff.data.begin() + (std::ptrdiff_t)noteIFD, tiff.data.end());
+				const uint64_t exifIFD(tiff.AddIFD({tiff.Raw(0x927c, 7, note), outside(tiff.Integers(0xa002, 4, widths))}));
+				const uint64_t gpsIFD(tiff.AddIFD({outside(tiff.Raw(5, 1, refs)), tiff.Rationals(6, {12345, 100})}));
+				const Bytes& data(tiff.Finish(tiff.AddIFD({tiff.Ascii(0x010f, "DJI"), tiff.Integer(0x8769, 4, exifIFD), tiff.Integer(0x8825, 4, gpsIFD)})));
+				CHECK(Parse(MakeJPEG(data), info, name) == PARSE_SUCCESS, name);
+				const bool has32(count == 1 || !isOutside), has8(count <= 4 || !isOutside);
+				CHECK(info.HasField(FIELD_ID_ImageWidth) == has32 && info.ImageWidth == (has32 ? 1001u : 0u), name);
+				CHECK(info.HasField(FIELD_ID_GeoLocation_SpeedX) == has32 && (!has32 || Near(info.GeoLocation.SpeedX, 1.5)), name);
+				CHECK(info.HasField(FIELD_ID_GeoLocation_AltitudeRef) == has8 && Near(info.GeoLocation.Altitude, has8 ? -123.45 : 123.45), name);
+			}
+}
+
 static void TestTIFFLimits() {
 	EXIFInfo info;
 	// thousands of pointers to the same IFD, or to the one holding them, are followed once
@@ -1073,6 +1110,7 @@ int main(int argc, const char** argv) {
 	TestTIFFPointers();
 	TestBigTIFFHeader();
 	TestShortValues();
+	TestExtraValues();
 	TestTIFFLimits();
 	TestBlocks();
 	TestCompressed();

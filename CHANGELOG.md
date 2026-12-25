@@ -65,8 +65,9 @@ this project uses [Semantic Versioning](https://semver.org/).
   - `SubjectArea` with two values, the center of the subject, was absent or read
     from an unrelated place. It now has both.
 
-  The other SHORT fields hold a single value and only change in files that state
-  three or more for one.
+  The other fields hold a single value and only change in files that state, for
+  one, more values than fit in the entry: the first of them was read from the
+  offset itself. This holds for BYTE, LONG and FLOAT as well.
 
 - A JPEG read from an `std::istream` that can not seek, as a pipe, was invalid if
   it had anything in front of the EXIF, as nearly all have, since skipping it

@@ -285,9 +285,9 @@ public:
 	// is fully attacker controlled and would wrap when added to the header start
 	uint64_t GetSubIFD() const { return (uint64_t)tiff_header_start + GetData(); }
 
-	// absolute offset of an array of SHORTs: up to two are stored in the entry itself, and
-	// more where it points to
-	uint64_t GetShortsOffset() const { return length <= 2 ? (uint64_t)offs + 8 : GetSubIFD(); }
+	// absolute offset of the values, of 'size' bytes each: in the entry itself if all of them
+	// fit in its 4 bytes, and where it points to if not
+	uint64_t GetValuesOffset(uint32_t size) const { return (uint64_t)length*size <= 4 ? (uint64_t)offs + 8 : GetSubIFD(); }
 
 	bool IsShort() const { return format == 3; }
 	bool IsLong() const { return format == 4; }
@@ -311,13 +311,16 @@ public:
 	bool Fetch(uint8_t& val) const {
 		if ((format != 1 && format != 2 && format != 6) || length == 0)
 			return false;
-		val = parse8(buf + offs + 8);
+		const uint64_t offset = GetValuesOffset(1);
+		if (!InBounds(offset, 1))
+			return false;
+		val = parse8(buf + (size_t)offset);
 		return true;
 	}
 	bool Fetch(uint16_t& val, uint32_t idx = 0) const {
 		if (!IsShort() || length <= idx)
 			return false;
-		const uint64_t offset = GetShortsOffset() + (uint64_t)idx*2;
+		const uint64_t offset = GetValuesOffset(2) + (uint64_t)idx*2;
 		if (!InBounds(offset, 2))
 			return false;
 		val = parse16(buf + (size_t)offset, alignIntel);
@@ -326,14 +329,20 @@ public:
 	bool Fetch(uint32_t& val) const {
 		if (!IsLong() || length == 0)
 			return false;
-		val = parse32(buf + offs + 8, alignIntel);
+		const uint64_t offset = GetValuesOffset(4);
+		if (!InBounds(offset, 4))
+			return false;
+		val = parse32(buf + (size_t)offset, alignIntel);
 		return true;
 	}
 	bool Fetch(float& val) const {
 		if (!IsFloat() || length == 0)
 			return false;
+		const uint64_t offset = GetValuesOffset(4);
+		if (!InBounds(offset, 4))
+			return false;
 		// a FLOAT is raw IEEE 754 bits, so the file can encode inf or NaN directly
-		const float value(parseFloat(buf + offs + 8, alignIntel));
+		const float value(parseFloat(buf + (size_t)offset, alignIntel));
 		if (!std::isfinite(value))
 			return false;
 		val = value;
@@ -809,7 +818,7 @@ void EXIFInfo::parseIFDExif(EntryParser& parser) {
 			// fits the buffer before sizing the vector to match it, rather than
 			// resizing first and relying on the per-element Fetch() bounds check
 			const uint64_t dataSize = (uint64_t)parser.GetLength()*2;
-			if (dataSize <= UINT32_MAX && parser.InBounds(parser.GetShortsOffset(), (uint32_t)dataSize)) {
+			if (dataSize <= UINT32_MAX && parser.InBounds(parser.GetValuesOffset(2), (uint32_t)dataSize)) {
 				SubjectArea.resize(parser.GetLength());
 				for (uint32_t i=0; i<parser.GetLength(); ++i)
 					SetFieldIf(FIELD_ID_SubjectArea, parser.Fetch(SubjectArea[i], i));
