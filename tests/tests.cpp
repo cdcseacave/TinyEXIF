@@ -819,6 +819,16 @@ static void TestXMPDescriptions() {
 	CHECK(info.parseFromXMPSegmentXML(xmp.data(), (unsigned)xmp.size()) == PARSE_SUCCESS, "descriptions");
 	CHECK(Near(info.GeoLocation.RollDegree, 1), "descriptions");
 	CHECK(info.MicroVideo.HasMotionPhoto == 1 && info.MicroVideo.MotionPhotoLength == 77, "descriptions");
+	// a directory without a video does not hide the one that has it
+	const char* const directories[] = {"", "<rdf:Seq/>", "<rdf:Seq><rdf:li/></rdf:Seq>",
+		"<rdf:Seq><rdf:li><Container:Item Item:Mime='image/jpeg' Item:Length='5'/></rdf:li></rdf:Seq>",
+		"<rdf:Seq><rdf:li><Container:Item Item:Mime='video/mp4' Item:Length='77'/></rdf:li></rdf:Seq>"};
+	const std::string open("<rdf:Description rdf:about='' GCamera:MotionPhoto='1'><Container:Directory>"), close("</Container:Directory></rdf:Description>");
+	for (int i=0; i<4; ++i) {
+		const std::string packet(XMP(open + directories[i] + close + open + directories[4] + close));
+		info.clear();
+		CHECK(info.parseFromXMPSegmentXML(packet.data(), (unsigned)packet.size()) == PARSE_SUCCESS && info.MicroVideo.MotionPhotoLength == 77, directories[i]);
+	}
 }
 
 static void TestXMPMalformed() {

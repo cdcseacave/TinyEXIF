@@ -2167,30 +2167,27 @@ struct ParseXMP {
 		const char* const szDirectories[2] = {"Container:Directory", "GContainer:Directory"};
 		const char* const szItems[2] = {"Container:Item", "GContainer:Item"};
 		for (unsigned i=0; i<2; ++i) {
-			const tinyxml2::XMLElement* directory(NULL);
-			for (const tinyxml2::XMLElement* description(document); directory == NULL && description != NULL; description = Next(description))
-				directory = description->FirstChildElement(szDirectories[i]);
-			if (directory == NULL)
-				continue;
-			const tinyxml2::XMLElement* const seq(directory->FirstChildElement("rdf:Seq"));
-			if (seq == NULL)
-				continue;
-			for (const tinyxml2::XMLElement* li(seq->FirstChildElement("rdf:li")); li != NULL; li=li->NextSiblingElement("rdf:li")) {
-				const tinyxml2::XMLElement* const item(li->FirstChildElement(szItems[i]));
-				if (item == NULL)
-					continue;
-				std::string itemMime;
-				if (!Value(item, "Item:Mime", itemMime) &&
-					!Value(item, "GContainer:ItemMime", itemMime))
-					continue;
-				if (!IsVideoMime(itemMime))
-					continue;
-				mime = itemMime;
-				// a container item may legitimately omit its length
-				hasLength =
-					Value(item, "Item:Length", length) ||
-					Value(item, "GContainer:ItemLength", length);
-				return true;
+			// (a directory without a video does not hide one in a later description)
+			for (const tinyxml2::XMLElement* description(document); description != NULL; description = Next(description)) {
+				const tinyxml2::XMLElement* const directory(description->FirstChildElement(szDirectories[i]));
+				const tinyxml2::XMLElement* const seq(directory != NULL ? directory->FirstChildElement("rdf:Seq") : NULL);
+				for (const tinyxml2::XMLElement* li(seq != NULL ? seq->FirstChildElement("rdf:li") : NULL); li != NULL; li=li->NextSiblingElement("rdf:li")) {
+					const tinyxml2::XMLElement* const item(li->FirstChildElement(szItems[i]));
+					if (item == NULL)
+						continue;
+					std::string itemMime;
+					if (!Value(item, "Item:Mime", itemMime) &&
+						!Value(item, "GContainer:ItemMime", itemMime))
+						continue;
+					if (!IsVideoMime(itemMime))
+						continue;
+					mime = itemMime;
+					// a container item may legitimately omit its length
+					hasLength =
+						Value(item, "Item:Length", length) ||
+						Value(item, "GContainer:ItemLength", length);
+					return true;
+				}
 			}
 		}
 		return false;
