@@ -609,6 +609,13 @@ static void TestJXLBoxes() {
 	Bytes wrap(MakeBox("jxlp", Bytes(8), SIZE_64));
 	std::fill(wrap.begin()+8, wrap.begin()+16, (uint8_t)0xff);
 	CHECK(Parse(MakeJXL({wrap, MakeBox("Exif", exif)}), info, "64-bit wrap") == PARSE_ABSENT_DATA, "64-bit wrap");
+	// a compressed box too short for its type does not hide what follows it
+	for (unsigned size=0; size<4; ++size) {
+		const Bytes shortBox(MakeBox("brob", Bytes(size, 'E')));
+		CHECK(Parse(MakeJXL({shortBox}), info, "short brob") == PARSE_ABSENT_DATA, "short brob");
+		CHECK(Parse(MakeJXL({shortBox, MakeBox("Exif", exif)}), info, "short brob") == PARSE_SUCCESS, "short brob");
+		CheckCamera(info, false, "short brob");
+	}
 	// a flood of empty boxes ends after a while
 	Bytes flood(MakeJXL({}));
 	for (unsigned i=0; i<100000; ++i)

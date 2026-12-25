@@ -1863,7 +1863,11 @@ int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor
 			break;
 		Box box = {position + headerSize, size - headerSize, false};
 		if (type == 0x62726f62) { // "brob"
-			if (box.size < 4 || !ReadSource(source, box.offset, 4, header))
+			if (box.size < 4) {
+				position += size;
+				continue;
+			}
+			if (!ReadSource(source, box.offset, 4, header))
 				break;
 			type = EntryParser::parse32(header.data(), false);
 			box.offset += 4;
