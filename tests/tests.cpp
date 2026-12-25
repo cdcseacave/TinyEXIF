@@ -590,6 +590,11 @@ static void TestCompressed() {
 	unsigned calls(0);
 	CHECK(info.parseFrom(both.data(), (unsigned)both.size(), Unstore, &calls) == PARSE_SUCCESS && calls == 2, "calls");
 	CheckCamera(info, true, "calls");
+	// but not for an empty box, which is corrupt with or without a function
+	const Bytes empty(MakeJXL({MakeBox("brob", Text("Exif")), MakeBox("brob", Text("xml "))}));
+	calls = 0;
+	CHECK(info.parseFrom(empty.data(), (unsigned)empty.size(), Unstore, &calls) == PARSE_CORRUPT_DATA && calls == 0, "empty");
+	CHECK(Parse(empty, info, "empty", NULL) == PARSE_CORRUPT_DATA && info.GetFields().empty(), "empty");
 	// a function that fails or ignores the limit
 	Bytes corrupt(both);
 	std::replace(corrupt.begin(), corrupt.end(), (uint8_t)0x5a, (uint8_t)0x5b);

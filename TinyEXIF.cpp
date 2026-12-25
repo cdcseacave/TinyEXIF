@@ -1825,6 +1825,8 @@ int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor
 		bool compressed;
 		// Read the content, and decompress it if it has to be
 		int Read(EXIFSource& source, uint32_t maxSize, EXIFDecompressor decompressor, void* userData, std::vector<uint8_t>& data) const {
+			if (size == 0) // not even a compressed box can be empty
+				return PARSE_CORRUPT_DATA;
 			if (compressed && decompressor == NULL)
 				return PARSE_COMPRESSED_DATA;
 			if (size > maxSize || !ReadSource(source, offset, size, data))
