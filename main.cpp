@@ -66,6 +66,9 @@ int main(int argc, const char** argv)
 		// reading it takes a Brotli decoder, which the demo does not have; see the README
 		std::cout << "error: the EXIF and XMP metadata is compressed\n";
 		return -3;
+	case TinyEXIF::PARSE_BARE_CODESTREAM:
+		std::cout << "error: a JPEG XL codestream has no EXIF or XMP metadata\n";
+		return -3;
 	default:
 		std::cout << "error: no EXIF or XMP metadata\n";
 		return -3;

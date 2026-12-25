@@ -1,2 +1,2 @@
 exit_code: 253
-error: no EXIF or XMP metadata
+error: a JPEG XL codestream has no EXIF or XMP metadata
