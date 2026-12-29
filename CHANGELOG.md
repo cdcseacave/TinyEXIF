@@ -20,10 +20,25 @@ this project uses [Semantic Versioning](https://semver.org/).
 - **WebP container support**: `parseFrom()` reads `EXIF` (raw TIFF or `"Exif\0\0"`-prefixed) and
   `XMP ` RIFF chunks with odd-length padding handling, overflow-safe length checks, chunk-count/size
   caps, and skips image data without reading it.
+- **DJI RTK accuracy** (`drone-dji:RtkStdLon`, `drone-dji:RtkStdLat`, `drone-dji:RtkStdHgt`):
+  sets `GeoLocation.AccuracyXY = hypot(RtkStdLat, RtkStdLon)` and `GeoLocation.AccuracyZ = RtkStdHgt`,
+  strictly gated by `drone-dji:RtkFlag == 50` (RTK fixed). Non-fixed flags (such as `16` or `34`)
+  do not populate accuracy.
+- **Autel `drone:` XMP namespace** (`Make` `"Autel Robotics"` or `"Autel"`, or `drone:` attributes
+  when `Make` is empty during XMP-before-EXIF JPEG parsing): parses `drone:AbsoluteAltitude`
+  (gated by `drone:GpsStatus != "Invalid"`), `drone:RelativeAltitude`, `drone:GimbalRoll/Pitch/YawDegree`,
+  `drone:FlightX/Y/ZSpeed`, `drone:DewarpFlag`, `drone:DewarpData`, `drone:ShutterType`, `drone:RtkFlag`,
+  and `drone:RtkStdLon/Lat/Hgt` gated by `drone:RtkFlag == 50`.
+- **Generic `Camera:GPSXYAccuracy` / `Camera:GPSZAccuracy`** fallback for any camera make when
+  `AccuracyXY` / `AccuracyZ` are not yet set.
+- **EXIF `GPSHPositioningError` (tag `0x001F`)**: populates `GeoLocation.AccuracyXY` if not yet set.
+  `GeoLocation.hasAccuracy()` continues to require both `AccuracyXY` and `AccuracyZ`; callers accepting
+  XY-only accuracy should inspect `HasField(FIELD_ID_GeoLocation_AccuracyXY)` or `AccuracyXY > 0`.
+  All accuracy fields reject non-finite, zero, and negative values cleanly.
 - **Standard EXIF GPS navigation tags**: `GeoLocation.GPSImgDirection` / `GPSImgDirectionRef`
   (`0x0011`/`0x0010`), `GeoLocation.GPSTrack` / `GPSTrackRef` (`0x000F`/`0x000E`), and
   `GeoLocation.GPSSpeed` (converted to m/s) / `GPSSpeedRef` (`0x000D`/`0x000C`, defaulting to `'K'`),
-  with `hasImgDirection()`, `hasTrack()`, and `hasGPSSpeed()`.
+  with `hasImgDirection()`, `hasTrack()`, and `hasGPSSpeed()`. Zero-denominator rationals are rejected.
 - **RTK flag and shutter type**: `GeoLocation.RtkFlag` (`drone-dji:RtkFlag` / `drone:RtkFlag`, with
   `hasRtkFlag()`) is now exposed whenever present (accuracy remains strictly gated by `RtkFlag == 50`);
   `ShutterType` (`drone-dji:ShutterType` / `drone:ShutterType`) exposes `"Mechanical"` / `"Electronic"`.
@@ -40,7 +55,13 @@ this project uses [Semantic Versioning](https://semver.org/).
   into `drone-dji:`.
 - `ParseXMP::Parse(uint32_t)` now rejects leading `'+'` signs as well as `'-'`.
 - `DewarpData` and `Camera:PerspectiveDistortion` now share a strict comma-separated list parser
-  that rejects leading, doubled, and trailing commas, and verify vector bounds before indexing.
+  that rejects leading, doubled, and trailing commas, exits early on overflow tails, and verifies
+  vector bounds before indexing.
+- `GPSSpeed`, `GPSTrack`, and `GPSImgDirection` reject zero-denominator rationals (`10/0`, `0/0`)
+  instead of returning `0.0`, and `FindGPSSpeedRef()` honors first-occurrence-wins for duplicate
+  tag `0x000C`.
+- PNG scanner skips compressed `iTXt` chunks during the initial scan so they do not consume
+  metadata slots or CRC-read I/O.
 - Documented `AccuracyXY` precedence: RTK fixed (`RtkFlag == 50`) always wins over EXIF
   `GPSHPositioningError` and `Camera:GPSXYAccuracy`; otherwise whichever of those two is parsed
   first wins (EXIF precedes XMP in TIFF, JPEG XL, PNG, and WebP).
@@ -49,24 +70,6 @@ this project uses [Semantic Versioning](https://semver.org/).
 - Shared-library ABI version bumped from `2` to `3` (`TinyEXIF-3.dll` on Windows,
   `libTinyEXIF.so.3` on Linux, `libTinyEXIF.3.dylib` on macOS) due to new members in `EXIFInfo`
   and `EXIFInfo::Geolocation_t`.
-
-## [Unreleased] - 1.3.1
-
-### Added
-- **DJI RTK accuracy** (`drone-dji:RtkStdLon`, `drone-dji:RtkStdLat`, `drone-dji:RtkStdHgt`):
-  sets `GeoLocation.AccuracyXY = hypot(RtkStdLat, RtkStdLon)` and `GeoLocation.AccuracyZ = RtkStdHgt`,
-  strictly gated by `drone-dji:RtkFlag == 50` (RTK fixed). Non-fixed flags (such as `16` or `34`)
-  do not populate accuracy.
-- **Autel `drone:` XMP namespace** (`Make` `"Autel Robotics"` or `"Autel"`): parses
-  `drone:AbsoluteAltitude` (gated by `drone:GpsStatus != "Invalid"`), `drone:RelativeAltitude`,
-  `drone:GimbalRoll/Pitch/YawDegree`, `drone:FlightX/Y/ZSpeed`, `drone:DewarpFlag`, `drone:DewarpData`,
-  and `drone:RtkStdLon/Lat/Hgt` gated by `drone:RtkFlag == 50`.
-- **Generic `Camera:GPSXYAccuracy` / `Camera:GPSZAccuracy`** fallback for any camera make when
-  `AccuracyXY` / `AccuracyZ` are not yet set.
-- **EXIF `GPSHPositioningError` (tag `0x001F`)**: populates `GeoLocation.AccuracyXY` if not yet set.
-  `GeoLocation.hasAccuracy()` continues to require both `AccuracyXY` and `AccuracyZ`; callers accepting
-  XY-only accuracy should inspect `HasField(FIELD_ID_GeoLocation_AccuracyXY)` or `AccuracyXY > 0`.
-- All accuracy fields reject non-finite, zero, and negative values cleanly.
 
 ## [1.3.0] - 2026-12-26
 

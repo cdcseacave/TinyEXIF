@@ -366,6 +366,19 @@ public:
 		val = parseRational(buf + (size_t)offset, alignIntel, IsSRational());
 		return true;
 	}
+	// Fetch a rational only when its denominator is non-zero, so malformed values
+	// such as 10/0 or 0/0 stay absent instead of reading back as 0.0.
+	bool FetchNonZeroDenRational(double& val) const {
+		if (!IsRational() || length == 0)
+			return false;
+		const uint64_t offset = GetSubIFD();
+		if (!InBounds(offset, 8))
+			return false;
+		if (parse32(buf + (size_t)offset + 4, alignIntel) == 0)
+			return false;
+		val = parseRational(buf + (size_t)offset, alignIntel, IsSRational());
+		return true;
+	}
 	bool Fetch(double& val, uint32_t idx) const {
 		if (!IsRational() || length <= idx)
 			return false;
@@ -1012,14 +1025,15 @@ static bool IsGPSMeasurementVoid(EntryParser& parser, unsigned offs, unsigned nu
 	return false;
 }
 
-// Return the EXIF GPSSpeedRef unit character ('K', 'M', 'N', ...) from the GPS IFD,
-// or 'K' (km/h, EXIF 2.32 default) when tag 0x000C is absent.
+// Return the EXIF GPSSpeedRef unit character ('K', 'M', 'N', ...) from the first
+// tag 0x000C in the GPS IFD (matching parseTIFF()'s first-occurrence-wins duplicate
+// filter), 0 if that first entry is malformed, or 'K' (EXIF 2.32 default) if absent.
 static uint8_t FindGPSSpeedRef(EntryParser& parser, unsigned offs, unsigned num_entries) {
 	uint8_t ref(0);
 	parser.Init(offs);
 	while (num_entries-- > 0 && parser.ParseTag())
-		if (parser.GetTag() == 12 && parser.Fetch(ref))
-			return ref;
+		if (parser.GetTag() == 12)
+			return parser.Fetch(ref) ? ref : 0;
 	return 'K';
 }
 
@@ -1102,7 +1116,7 @@ void EXIFInfo::parseIFDGPS(EntryParser& parser, uint8_t gpsSpeedRef) {
 		case 'N': factor = 1852.0 / 3600.0; break;
 		default: break;
 		}
-		if (factor > 0.0 && parser.Fetch(speed) && std::isfinite(speed) && speed >= 0.0 &&
+		if (factor > 0.0 && parser.FetchNonZeroDenRational(speed) && std::isfinite(speed) && speed >= 0.0 &&
 			AssignFinite(GeoLocation.GPSSpeed, speed * factor))
 			SetField(FIELD_ID_GeoLocation_GPSSpeed);
 		break;
@@ -1116,7 +1130,7 @@ void EXIFInfo::parseIFDGPS(EntryParser& parser, uint8_t gpsSpeedRef) {
 	case 15: {
 		// GPS track (direction of movement), in degrees [0, 360]
 		double track(0);
-		if (parser.Fetch(track) && std::isfinite(track) && track >= 0.0 && track <= 360.0 &&
+		if (parser.FetchNonZeroDenRational(track) && std::isfinite(track) && track >= 0.0 && track <= 360.0 &&
 			AssignFinite(GeoLocation.GPSTrack, track))
 			SetField(FIELD_ID_GeoLocation_GPSTrack);
 		break;
@@ -1130,7 +1144,7 @@ void EXIFInfo::parseIFDGPS(EntryParser& parser, uint8_t gpsSpeedRef) {
 	case 17: {
 		// GPS image direction (camera azimuth), in degrees [0, 360]
 		double dir(0);
-		if (parser.Fetch(dir) && std::isfinite(dir) && dir >= 0.0 && dir <= 360.0 &&
+		if (parser.FetchNonZeroDenRational(dir) && std::isfinite(dir) && dir >= 0.0 && dir <= 360.0 &&
 			AssignFinite(GeoLocation.GPSImgDirection, dir))
 			SetField(FIELD_ID_GeoLocation_GPSImgDirection);
 		break;
@@ -2118,9 +2132,12 @@ int EXIFInfo::parseFromPNGFile(EXIFSource& source) {
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 		else
 		if (type == 0x69545874u && xmps.size() < MAX_METADATA_CHUNKS && length >= XMP_KEYWORD_SIZE + 4) { // "iTXt"
-			std::vector<uint8_t> keyword;
-			if (ReadSource(source, chunk.offset, XMP_KEYWORD_SIZE, keyword) &&
-				std::equal(keyword.begin(), keyword.end(), reinterpret_cast<const uint8_t*>(XMP_KEYWORD)))
+			std::vector<uint8_t> prefix;
+			// Check keyword and compression flag (0 = uncompressed) during scan so
+			// compressed iTXt chunks neither consume metadata slots nor trigger CRC I/O.
+			if (ReadSource(source, chunk.offset, XMP_KEYWORD_SIZE + 1, prefix) &&
+				std::equal(prefix.begin(), prefix.begin() + (std::ptrdiff_t)XMP_KEYWORD_SIZE, reinterpret_cast<const uint8_t*>(XMP_KEYWORD)) &&
+				prefix[XMP_KEYWORD_SIZE] == 0)
 				xmps.push_back(chunk);
 		}
 #endif // TINYEXIF_NO_XMP_SUPPORT
@@ -2422,9 +2439,10 @@ struct ParseXMP {
 	// with no digits at all or with other text after them, is reported as absent instead
 	// of as a zero or as the digits alone; strtoull, not strtoul, is used so the range
 	// check is meaningful where unsigned long is only 32 bits wide.
-	// note UINT32_MAX doubles as the "absent" sentinel of seven fields fed from here -
-	// Distortion.DewarpFlag and the six GPano pixel counts - so for those a saturated
-	// value reads back as absent through their hasXxx(); fail-safe, but not distinguishable.
+	// note UINT32_MAX doubles as the "absent" sentinel of eight fields fed from here -
+	// Distortion.DewarpFlag, GeoLocation.RtkFlag, and the six GPano pixel counts - so for
+	// those a saturated value reads back as absent through their hasXxx(); fail-safe, but
+	// not distinguishable.
 	//
 	// The double overload above has the same collision with its own sentinel: strtod
 	// parses "1.7976931348623157e308" to exactly DBL_MAX, which clear() uses to mean
@@ -2478,6 +2496,8 @@ struct ParseXMP {
 		values.reserve(count);
 		const char* p(szText);
 		for (;;) {
+			if (values.size() == count)
+				return false;
 			const char* const comma(strchr(p, ','));
 			const std::string item(comma != NULL ? std::string(p, comma) : std::string(p));
 			// strtod, not std::stod: this is attacker controlled XMP text and
@@ -2485,7 +2505,7 @@ struct ParseXMP {
 			// nothing between here and parseFrom() catches - it would abort the
 			// process instead of returning one of the documented error codes
 			double value(0);
-			if (values.size() == count || !Tools::strToDouble(item.c_str(), value))
+			if (!Tools::strToDouble(item.c_str(), value))
 				return false;
 			values.push_back(value);
 			if (comma == NULL)
@@ -2682,14 +2702,20 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 	// namespace explicitly so it does not fall into drone-dji: (both use rdf:about="DJI Meta Data").
 	const bool isAutelXMP(Make.empty() && (
 		ParseXMP::Has(document, "drone:RtkFlag") ||
+		ParseXMP::Has(document, "drone:RtkStdLat") ||
+		ParseXMP::Has(document, "drone:RtkStdLon") ||
+		ParseXMP::Has(document, "drone:RtkStdHgt") ||
 		ParseXMP::Has(document, "drone:GimbalYawDegree") ||
 		ParseXMP::Has(document, "drone:GimbalPitchDegree") ||
 		ParseXMP::Has(document, "drone:GimbalRollDegree") ||
 		ParseXMP::Has(document, "drone:AbsoluteAltitude") ||
 		ParseXMP::Has(document, "drone:RelativeAltitude") ||
 		ParseXMP::Has(document, "drone:FlightXSpeed") ||
+		ParseXMP::Has(document, "drone:FlightYSpeed") ||
+		ParseXMP::Has(document, "drone:FlightZSpeed") ||
 		ParseXMP::Has(document, "drone:DewarpFlag") ||
-		ParseXMP::Has(document, "drone:DewarpData")));
+		ParseXMP::Has(document, "drone:DewarpData") ||
+		ParseXMP::Has(document, "drone:ShutterType")));
 	if (0 == strcasecmp(Make.c_str(), "Autel Robotics") || 0 == strcasecmp(Make.c_str(), "Autel") || isAutelXMP) {
 		// Autel drones write rdf:about="DJI Meta Data" with the drone: prefix (same schema as drone-dji:)
 		parseDrone("drone:", false);
