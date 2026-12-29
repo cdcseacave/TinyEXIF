@@ -11,6 +11,24 @@ this project uses [Semantic Versioning](https://semver.org/).
      <version>" form as a transitional fallback, so a tag pushed before the
      rename still works -- but renaming first keeps this file accurate.) -->
 
+## [Unreleased] - 1.3.1
+
+### Added
+- **DJI RTK accuracy** (`drone-dji:RtkStdLon`, `drone-dji:RtkStdLat`, `drone-dji:RtkStdHgt`):
+  sets `GeoLocation.AccuracyXY = hypot(RtkStdLat, RtkStdLon)` and `GeoLocation.AccuracyZ = RtkStdHgt`,
+  strictly gated by `drone-dji:RtkFlag == 50` (RTK fixed). Non-fixed flags (such as `16` or `34`)
+  do not populate accuracy.
+- **Autel `drone:` XMP namespace** (`Make` `"Autel Robotics"` or `"Autel"`): parses
+  `drone:AbsoluteAltitude` (gated by `drone:GpsStatus != "Invalid"`), `drone:RelativeAltitude`,
+  `drone:GimbalRoll/Pitch/YawDegree`, `drone:FlightX/Y/ZSpeed`, `drone:DewarpFlag`, `drone:DewarpData`,
+  and `drone:RtkStdLon/Lat/Hgt` gated by `drone:RtkFlag == 50`.
+- **Generic `Camera:GPSXYAccuracy` / `Camera:GPSZAccuracy`** fallback for any camera make when
+  `AccuracyXY` / `AccuracyZ` are not yet set.
+- **EXIF `GPSHPositioningError` (tag `0x001F`)**: populates `GeoLocation.AccuracyXY` if not yet set.
+  `GeoLocation.hasAccuracy()` continues to require both `AccuracyXY` and `AccuracyZ`; callers accepting
+  XY-only accuracy should inspect `HasField(FIELD_ID_GeoLocation_AccuracyXY)` or `AccuracyXY > 0`.
+- All accuracy fields reject non-finite, zero, and negative values cleanly.
+
 ## [1.3.0] - 2026-12-26
 
 ### Added

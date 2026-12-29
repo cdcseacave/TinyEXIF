@@ -1125,6 +1125,161 @@ static void TestXMPLimits() {
 	CHECK(Parse(MakeJXL({MakeBox("xml ", notXMP), MakeBox("xml ", notXMP), MakeBox("xml ", Text(valid))}), info, "boxes") == PARSE_SUCCESS, "boxes");
 	CHECK(Parse(MakeJXL({MakeBox("xml ", notXMP), MakeBox("xml ", Text(valid + blank))}), info, "boxes") == PARSE_CORRUPT_DATA, "boxes");
 }
+
+static Bytes MakeEXIFWithGPS(const std::string& make, const std::vector<TIFFBuilder::Tag>& extraGPS, const std::string& xmp = "") {
+	TIFFBuilder tiff(true, false);
+	TIFFBuilder::Tags gps;
+	gps.push_back(tiff.Ascii(1, "N"));
+	gps.push_back(tiff.Rationals(2, {10, 1, 20, 1, 30, 1}));
+	gps.push_back(tiff.Ascii(3, "E"));
+	gps.push_back(tiff.Rationals(4, {20, 1, 30, 1, 40, 1}));
+	gps.push_back(tiff.Rationals(6, {100, 1}));
+	for (size_t i=0; i<extraGPS.size(); ++i)
+		gps.push_back(extraGPS[i]);
+	const uint64_t gpsIFD(tiff.AddIFD(gps));
+	TIFFBuilder::Tags image;
+	if (!make.empty())
+		image.push_back(tiff.Ascii(0x010f, make));
+	if (!xmp.empty())
+		image.push_back(tiff.Raw(0x02bc, 1, Text(xmp)));
+	image.push_back(tiff.Integer(0x8825, 4, gpsIFD));
+	return tiff.Finish(tiff.AddIFD(image));
+}
+
+static void TestGPSAccuracy() {
+	// 1. Version macro check
+	CHECK(TINYEXIF_MAJOR_VERSION == 1 && TINYEXIF_MINOR_VERSION == 3 && TINYEXIF_PATCH_VERSION == 1, "version macros");
+	CHECK(TINYEXIF_VERSION == 10301 && std::string(TINYEXIF_VERSION_STRING) == "1.3.1", "version numeric/string");
+
+	EXIFInfo info;
+	// 2. DJI drone-dji: RTK fixed (RtkFlag == 50) accepted; hypot(0.03, 0.04) == 0.05
+	const std::string djiFixed(XMP(
+		"<rdf:Description rdf:about='DJI Meta Data' xmlns:drone-dji='http://www.dji.com/drone-dji/1.0/' "
+		"drone-dji:RtkFlag='50' drone-dji:RtkStdLat='0.03' drone-dji:RtkStdLon='0.04' drone-dji:RtkStdHgt='0.07'/>"));
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, djiFixed), info, "dji rtk 50") == PARSE_SUCCESS, "dji rtk 50");
+	CHECK(info.GeoLocation.hasAccuracy() && info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && info.HasField(FIELD_ID_GeoLocation_AccuracyZ), "dji rtk 50 flags");
+	CHECK(Near(info.GeoLocation.AccuracyXY, 0.05) && Near(info.GeoLocation.AccuracyZ, 0.07), "dji rtk 50 values");
+
+	// RtkFlag with surrounding whitespace
+	const std::string djiFixedSpace(XMP(
+		"<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag=' 50 ' "
+		"drone-dji:RtkStdLat='0.03' drone-dji:RtkStdLon='0.04' drone-dji:RtkStdHgt='0.08'/>"));
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, djiFixedSpace), info, "dji rtk 50 ws") == PARSE_SUCCESS, "dji rtk 50 ws");
+	CHECK(info.GeoLocation.hasAccuracy() && Near(info.GeoLocation.AccuracyXY, 0.05) && Near(info.GeoLocation.AccuracyZ, 0.08), "dji rtk 50 ws values");
+
+	// 3. DJI drone-dji: non-fixed / malformed RtkFlag rejected even with tiny RtkStd*
+	const char* const badFlags[] = {"0", "16", "34", "49", "51", "-50", "50.0", "50x", "", "fixed"};
+	for (size_t i=0; i<sizeof(badFlags)/sizeof(badFlags[0]); ++i) {
+		const std::string xmp(XMP(
+			std::string("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='") + badFlags[i] +
+			"' drone-dji:RtkStdLat='0.002' drone-dji:RtkStdLon='0.002' drone-dji:RtkStdHgt='0.004'/>"));
+		CHECK(Parse(MakeEXIFWithGPS("DJI", {}, xmp), info, std::string("dji bad flag ") + badFlags[i]) == PARSE_SUCCESS, badFlags[i]);
+		CHECK(!info.GeoLocation.hasAccuracy() && !info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && !info.HasField(FIELD_ID_GeoLocation_AccuracyZ), std::string("dji reject flag ") + badFlags[i]);
+		CHECK(info.GeoLocation.AccuracyXY == 0.0 && info.GeoLocation.AccuracyZ == 0.0, std::string("dji zero acc ") + badFlags[i]);
+	}
+	// Missing RtkFlag rejected
+	const std::string djiNoFlag(XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkStdLat='0.01' drone-dji:RtkStdLon='0.01' drone-dji:RtkStdHgt='0.02'/>"));
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, djiNoFlag), info, "dji no flag") == PARSE_SUCCESS, "dji no flag");
+	CHECK(!info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && !info.HasField(FIELD_ID_GeoLocation_AccuracyZ), "dji no flag absent");
+
+	// 4. Autel drone: namespace (both "Autel Robotics" and "Autel", with and without rdf:about="DJI Meta Data")
+	const char* const autelMakes[] = {"Autel Robotics", "Autel"};
+	const char* const autelAbouts[] = {"DJI Meta Data", ""};
+	for (size_t m=0; m<2; ++m)
+		for (size_t a=0; a<2; ++a) {
+			const std::string xmp(XMP(
+				std::string("<rdf:Description rdf:about='") + autelAbouts[a] +
+				"' xmlns:drone='http://www.dji.com/drone-dji/1.0/' "
+				"drone:AbsoluteAltitude='+250.5' drone:RelativeAltitude='+45.25' "
+				"drone:GimbalRollDegree='1.25' drone:GimbalPitchDegree='-75.5' drone:GimbalYawDegree='-120.0' "
+				"drone:FlightXSpeed='-1.5' drone:FlightYSpeed='2.5' drone:FlightZSpeed='0.5' "
+				"drone:CalibratedFocalLength='4000.0' "
+				"drone:DewarpFlag='0' drone:DewarpData='2025-01-01;3000,3000,0,0,-0.1,0.02,0.001,-0.002,0.003' "
+				"drone:RtkFlag='50' drone:RtkStdLat='0.03' drone:RtkStdLon='0.04' drone:RtkStdHgt='0.06'/>"));
+			const std::string label(std::string("autel ") + autelMakes[m] + " about=" + autelAbouts[a]);
+			CHECK(Parse(MakeEXIFWithGPS(autelMakes[m], {}, xmp), info, label) == PARSE_SUCCESS, label);
+			CHECK(Near(info.GeoLocation.Altitude, 250.5) && Near(info.GeoLocation.RelativeAltitude, 45.25), label + " alt");
+			CHECK(Near(info.GeoLocation.RollDegree, 1.25) && Near(info.GeoLocation.PitchDegree, -75.5) && Near(info.GeoLocation.YawDegree, -120.0), label + " gimbal");
+			CHECK(Near(info.GeoLocation.SpeedX, -1.5) && Near(info.GeoLocation.SpeedY, 2.5) && Near(info.GeoLocation.SpeedZ, 0.5), label + " speed");
+			CHECK(info.Distortion.hasDewarpFlag() && info.Distortion.DewarpFlag == 0, label + " dewarpflag");
+			CHECK(info.Distortion.hasDistortion() && Near(info.Distortion.K1, -0.1) && Near(info.Distortion.K3, 0.003), label + " dewarpdata");
+			CHECK(info.GeoLocation.hasAccuracy() && Near(info.GeoLocation.AccuracyXY, 0.05) && Near(info.GeoLocation.AccuracyZ, 0.06), label + " rtk");
+			CHECK(!info.HasField(FIELD_ID_Calibration_FocalLength), label + " no autel calib focal");
+		}
+	// Autel non-fixed RtkFlag rejected and GpsStatus=Invalid skips AbsoluteAltitude
+	const std::string autelBad(XMP(
+		"<rdf:Description rdf:about='DJI Meta Data' drone:GpsStatus='Invalid' drone:AbsoluteAltitude='+250.5' "
+		"drone:RtkFlag='34' drone:RtkStdLat='0.002' drone:RtkStdLon='0.002' drone:RtkStdHgt='0.004'/>"));
+	CHECK(Parse(MakeEXIFWithGPS("Autel Robotics", {}, autelBad), info, "autel bad") == PARSE_SUCCESS, "autel bad");
+	CHECK(!info.GeoLocation.hasAccuracy() && !info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && !info.HasField(FIELD_ID_GeoLocation_AccuracyZ), "autel rtk 34 rejected");
+	CHECK(info.GeoLocation.Altitude == 100.0, "autel invalid status keeps exif alt");
+
+	// 5. Generic Camera:GPSXYAccuracy / GPSZAccuracy fallback for any make
+	const std::string camAcc(XMP(
+		"<rdf:Description rdf:about='' xmlns:Camera='http://pix4d.com/camera/1.0' "
+		"Camera:GPSXYAccuracy='0.12' Camera:GPSZAccuracy='0.24'/>"));
+	const char* const genericMakes[] = {"TestCam", "senseFly", "Sentera", "PARROT"};
+	for (size_t i=0; i<sizeof(genericMakes)/sizeof(genericMakes[0]); ++i) {
+		CHECK(Parse(MakeEXIFWithGPS(genericMakes[i], {}, camAcc), info, std::string("camAcc ") + genericMakes[i]) == PARSE_SUCCESS, genericMakes[i]);
+		CHECK(info.GeoLocation.hasAccuracy() && Near(info.GeoLocation.AccuracyXY, 0.12) && Near(info.GeoLocation.AccuracyZ, 0.24), std::string("camAcc vals ") + genericMakes[i]);
+	}
+	// DJI with RtkFlag=50 prefers RTK over Camera:GPS*Accuracy
+	const std::string djiBoth(XMP(
+		"<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='50' "
+		"drone-dji:RtkStdLat='0.03' drone-dji:RtkStdLon='0.04' drone-dji:RtkStdHgt='0.07' "
+		"Camera:GPSXYAccuracy='0.5' Camera:GPSZAccuracy='0.9'/>"));
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, djiBoth), info, "dji prefers rtk") == PARSE_SUCCESS, "dji prefers rtk");
+	CHECK(Near(info.GeoLocation.AccuracyXY, 0.05) && Near(info.GeoLocation.AccuracyZ, 0.07), "dji prefers rtk vals");
+	// DJI with RtkFlag=34 falls back to Camera:GPS*Accuracy
+	const std::string djiFloatFallback(XMP(
+		"<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='34' "
+		"drone-dji:RtkStdLat='0.002' drone-dji:RtkStdLon='0.002' drone-dji:RtkStdHgt='0.004' "
+		"Camera:GPSXYAccuracy='0.5' Camera:GPSZAccuracy='0.9'/>"));
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, djiFloatFallback), info, "dji float fallback") == PARSE_SUCCESS, "dji float fallback");
+	CHECK(Near(info.GeoLocation.AccuracyXY, 0.5) && Near(info.GeoLocation.AccuracyZ, 0.9), "dji float fallback vals");
+
+	// 6. Standard EXIF GPSHPositioningError (tag 0x001F)
+	TIFFBuilder tb(true, false);
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {tb.Rationals(0x001F, {25, 10})}), info, "gps herr") == PARSE_SUCCESS, "gps herr");
+	CHECK(info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && !info.HasField(FIELD_ID_GeoLocation_AccuracyZ), "gps herr xy only");
+	CHECK(!info.GeoLocation.hasAccuracy() && Near(info.GeoLocation.AccuracyXY, 2.5) && info.GeoLocation.AccuracyZ == 0.0, "gps herr val");
+	// RTK fixed in XMP overrides GPSHPositioningError
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {tb.Rationals(0x001F, {25, 10})}, djiFixed), info, "gps herr overridden by rtk") == PARSE_SUCCESS, "gps herr overridden");
+	CHECK(info.GeoLocation.hasAccuracy() && Near(info.GeoLocation.AccuracyXY, 0.05) && Near(info.GeoLocation.AccuracyZ, 0.07), "gps herr overridden vals");
+	// GPSHPositioningError preserved when RtkFlag != 50; Camera:GPSZAccuracy fills Z without overwriting XY
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {tb.Rationals(0x001F, {25, 10})}, XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='16' drone-dji:RtkStdLat='0.002' drone-dji:RtkStdLon='0.002' drone-dji:RtkStdHgt='0.004' Camera:GPSXYAccuracy='9.0' Camera:GPSZAccuracy='3.5'/>")), info, "gps herr kept") == PARSE_SUCCESS, "gps herr kept");
+	CHECK(info.GeoLocation.hasAccuracy() && Near(info.GeoLocation.AccuracyXY, 2.5) && Near(info.GeoLocation.AccuracyZ, 3.5), "gps herr kept vals");
+	// Invalid GPSHPositioningError rejected: 0/1, 1/0, negative SRATIONAL (-5/10), wrong type SHORT
+	const TIFFBuilder::Tag badHerr[] = {
+		tb.Rationals(0x001F, {0, 1}),
+		tb.Rationals(0x001F, {1, 0}),
+		{0x001F, 10, 1, Bytes({0xfb, 0xff, 0xff, 0xff, 0x0a, 0x00, 0x00, 0x00})},
+		tb.Integer(0x001F, 3, 5),
+	};
+	for (size_t i=0; i<sizeof(badHerr)/sizeof(badHerr[0]); ++i) {
+		CHECK(Parse(MakeEXIFWithGPS("TestCam", {badHerr[i]}), info, "bad herr " + std::to_string(i)) == PARSE_SUCCESS, "bad herr");
+		CHECK(!info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && info.GeoLocation.AccuracyXY == 0.0, "bad herr rejected " + std::to_string(i));
+	}
+
+	// 7. Invalid / non-finite / negative / zero XMP accuracy values rejected cleanly
+	const char* const badVals[] = {"0", "-0.0", "-0.01", "nan", "inf", "-inf", "1/0", "abc", "1e999"};
+	for (size_t i=0; i<sizeof(badVals)/sizeof(badVals[0]); ++i) {
+		const std::string v(badVals[i]);
+		const std::string xmpRtk(XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='50' drone-dji:RtkStdLat='" + v + "' drone-dji:RtkStdLon='0.04' drone-dji:RtkStdHgt='" + v + "'/>"));
+		CHECK(Parse(MakeEXIFWithGPS("DJI", {}, xmpRtk), info, "bad rtk val " + v) == PARSE_SUCCESS, "bad rtk val " + v);
+		CHECK(!info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && !info.HasField(FIELD_ID_GeoLocation_AccuracyZ), "bad rtk rejected " + v);
+		const std::string xmpCam(XMP("<rdf:Description rdf:about='' Camera:GPSXYAccuracy='" + v + "' Camera:GPSZAccuracy='" + v + "'/>"));
+		CHECK(Parse(MakeEXIFWithGPS("TestCam", {}, xmpCam), info, "bad cam val " + v) == PARSE_SUCCESS, "bad cam val " + v);
+		CHECK(!info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && !info.HasField(FIELD_ID_GeoLocation_AccuracyZ), "bad cam rejected " + v);
+	}
+	// Overflow in hypot(1.5e308, 1.5e308) rejected; large finite hypot(1e200, 1e200) accepted
+	const std::string rtkOverflow(XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='50' drone-dji:RtkStdLat='1.5e308' drone-dji:RtkStdLon='1.5e308' drone-dji:RtkStdHgt='0.05'/>"));
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, rtkOverflow), info, "rtk overflow") == PARSE_SUCCESS, "rtk overflow");
+	CHECK(!info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && info.HasField(FIELD_ID_GeoLocation_AccuracyZ) && Near(info.GeoLocation.AccuracyZ, 0.05), "rtk overflow partial");
+	const std::string rtkHugeFinite(XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='50' drone-dji:RtkStdLat='1e200' drone-dji:RtkStdLon='1e200' drone-dji:RtkStdHgt='1e200'/>"));
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, rtkHugeFinite), info, "rtk huge finite") == PARSE_SUCCESS, "rtk huge finite");
+	CHECK(info.GeoLocation.hasAccuracy() && std::isfinite(info.GeoLocation.AccuracyXY), "rtk huge finite accepted");
+}
 #endif // TINYEXIF_NO_XMP_SUPPORT
 
 // Every truncation of every file; every byte, 4 and 8 bytes of it overwritten with the extreme
@@ -1305,6 +1460,7 @@ int main(int argc, const char** argv) {
 	TestXMPMalformed();
 	TestXMPFormats();
 	TestXMPLimits();
+	TestGPSAccuracy();
 #endif // TINYEXIF_NO_XMP_SUPPORT
 	TestCorruptions(files);
 	std::printf("%u checks, %u failures\n", g_checks, g_failures);

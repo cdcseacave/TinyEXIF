@@ -17,7 +17,7 @@
 
 #define TINYEXIF_MAJOR_VERSION 1
 #define TINYEXIF_MINOR_VERSION 3
-#define TINYEXIF_PATCH_VERSION 0
+#define TINYEXIF_PATCH_VERSION 1
 
 // TINYEXIF_VERSION_STRING and TINYEXIF_VERSION are derived from the three
 // macros above -- change only MAJOR/MINOR/PATCH above, never these directly.
@@ -529,7 +529,7 @@ public:
 		double SpeedX;                  // Flight speed on X in meters/second
 		double SpeedY;                  // Flight speed on Y in meters/second
 		double SpeedZ;                  // Flight speed on Z in meters/second
-		double AccuracyXY;              // GPS accuracy on XY in meters
+		double AccuracyXY;              // GPS accuracy on XY in meters (hypot(RtkStdLat, RtkStdLon) for RTK fixed)
 		double AccuracyZ;               // GPS accuracy on Z in meters
 		double GPSDOP;                  // GPS DOP (data degree of precision)
 		uint16_t GPSDifferential;       // Differential correction applied to the GPS receiver (may not exist)

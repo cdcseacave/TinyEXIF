@@ -217,6 +217,15 @@ static bool AssignFinite(double& field, double value) {
 	return true;
 }
 
+// Store 'value' in 'field' only if it is finite and strictly positive (e.g.
+// GPS accuracy estimates, for which zero or negative values are invalid).
+static bool AssignPositiveFinite(double& field, double value) {
+	if (!std::isfinite(value) || value <= 0.0)
+		return false;
+	field = value;
+	return true;
+}
+
 
 // Parser helper
 class EntryParser {
@@ -1074,6 +1083,15 @@ void EXIFInfo::parseIFDGPS(EntryParser& parser) {
 		// GPS differential indicates whether differential correction is applied to the GPS receiver
 		SetFieldIf(FIELD_ID_GeoLocation_GPSDifferential, parser.Fetch(GeoLocation.GPSDifferential));
 		break;
+
+	case 31: {
+		// GPS horizontal positioning error in meters (EXIF 2.3+)
+		double hError(0);
+		if (!HasField(FIELD_ID_GeoLocation_AccuracyXY) &&
+			parser.Fetch(hError) && AssignPositiveFinite(GeoLocation.AccuracyXY, hError))
+			SetField(FIELD_ID_GeoLocation_AccuracyXY);
+		break;
+	}
 	}
 }
 
@@ -2258,31 +2276,34 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 	}
 
 	// Try parsing the XMP content for supported maker's info.
-	if (0 == strcasecmp(Make.c_str(), "DJI") || ParseXMP::IsAbout(document, "DJI Meta Data")) {
-		// the absolute altitude needs a GPS fix, and without one DJI marks it invalid
+	const auto parseDrone = [&](const char* prefix, bool bDJI) {
+		const std::string p(prefix);
+		// the absolute altitude needs a GPS fix, and without one the drone marks it invalid
 		// through GpsStatus, as EXIF does through GPSStatus 'V'
 		std::string gpsStatus;
-		if (!ParseXMP::Value(document, "drone-dji:GpsStatus", gpsStatus) || 0 != strcasecmp(gpsStatus.c_str(), "Invalid"))
-			SetFieldIf(FIELD_ID_GeoLocation_Altitude, ParseXMP::Value(document, "drone-dji:AbsoluteAltitude", GeoLocation.Altitude));
-		SetFieldIf(FIELD_ID_GeoLocation_RelativeAltitude, ParseXMP::Value(document, "drone-dji:RelativeAltitude", GeoLocation.RelativeAltitude));
-		SetFieldIf(FIELD_ID_GeoLocation_RollDegree, ParseXMP::Value(document, "drone-dji:GimbalRollDegree", GeoLocation.RollDegree));
-		SetFieldIf(FIELD_ID_GeoLocation_PitchDegree, ParseXMP::Value(document, "drone-dji:GimbalPitchDegree", GeoLocation.PitchDegree));
-		SetFieldIf(FIELD_ID_GeoLocation_YawDegree, ParseXMP::Value(document, "drone-dji:GimbalYawDegree", GeoLocation.YawDegree));
-		SetFieldIf(FIELD_ID_Calibration_FocalLength, ParseXMP::Value(document, "drone-dji:CalibratedFocalLength", Calibration.FocalLength));
-		SetFieldIf(FIELD_ID_Calibration_OpticalCenterX, ParseXMP::Value(document, "drone-dji:CalibratedOpticalCenterX", Calibration.OpticalCenterX));
-		SetFieldIf(FIELD_ID_Calibration_OpticalCenterY, ParseXMP::Value(document, "drone-dji:CalibratedOpticalCenterY", Calibration.OpticalCenterY));
+		if (!ParseXMP::Value(document, (p + "GpsStatus").c_str(), gpsStatus) || 0 != strcasecmp(gpsStatus.c_str(), "Invalid"))
+			SetFieldIf(FIELD_ID_GeoLocation_Altitude, ParseXMP::Value(document, (p + "AbsoluteAltitude").c_str(), GeoLocation.Altitude));
+		SetFieldIf(FIELD_ID_GeoLocation_RelativeAltitude, ParseXMP::Value(document, (p + "RelativeAltitude").c_str(), GeoLocation.RelativeAltitude));
+		SetFieldIf(FIELD_ID_GeoLocation_RollDegree, ParseXMP::Value(document, (p + "GimbalRollDegree").c_str(), GeoLocation.RollDegree));
+		SetFieldIf(FIELD_ID_GeoLocation_PitchDegree, ParseXMP::Value(document, (p + "GimbalPitchDegree").c_str(), GeoLocation.PitchDegree));
+		SetFieldIf(FIELD_ID_GeoLocation_YawDegree, ParseXMP::Value(document, (p + "GimbalYawDegree").c_str(), GeoLocation.YawDegree));
+		if (bDJI) {
+			SetFieldIf(FIELD_ID_Calibration_FocalLength, ParseXMP::Value(document, (p + "CalibratedFocalLength").c_str(), Calibration.FocalLength));
+			SetFieldIf(FIELD_ID_Calibration_OpticalCenterX, ParseXMP::Value(document, (p + "CalibratedOpticalCenterX").c_str(), Calibration.OpticalCenterX));
+			SetFieldIf(FIELD_ID_Calibration_OpticalCenterY, ParseXMP::Value(document, (p + "CalibratedOpticalCenterY").c_str(), Calibration.OpticalCenterY));
+		}
 		// flight speed: the DJI MakerNote has it at binary precision and wins in either
 		// segment order, as it overwrites while this XMP text only fills in a missing one
 		if (!HasField(FIELD_ID_GeoLocation_SpeedX))
-			SetFieldIf(FIELD_ID_GeoLocation_SpeedX, ParseXMP::Value(document, "drone-dji:FlightXSpeed", GeoLocation.SpeedX));
+			SetFieldIf(FIELD_ID_GeoLocation_SpeedX, ParseXMP::Value(document, (p + "FlightXSpeed").c_str(), GeoLocation.SpeedX));
 		if (!HasField(FIELD_ID_GeoLocation_SpeedY))
-			SetFieldIf(FIELD_ID_GeoLocation_SpeedY, ParseXMP::Value(document, "drone-dji:FlightYSpeed", GeoLocation.SpeedY));
+			SetFieldIf(FIELD_ID_GeoLocation_SpeedY, ParseXMP::Value(document, (p + "FlightYSpeed").c_str(), GeoLocation.SpeedY));
 		if (!HasField(FIELD_ID_GeoLocation_SpeedZ))
-			SetFieldIf(FIELD_ID_GeoLocation_SpeedZ, ParseXMP::Value(document, "drone-dji:FlightZSpeed", GeoLocation.SpeedZ));
-		SetFieldIf(FIELD_ID_Distortion_DewarpFlag, ParseXMP::Value(document, "drone-dji:DewarpFlag", Distortion.DewarpFlag));
+			SetFieldIf(FIELD_ID_GeoLocation_SpeedZ, ParseXMP::Value(document, (p + "FlightZSpeed").c_str(), GeoLocation.SpeedZ));
+		SetFieldIf(FIELD_ID_Distortion_DewarpFlag, ParseXMP::Value(document, (p + "DewarpFlag").c_str(), Distortion.DewarpFlag));
 		// DewarpData lands in a local: the fields it feeds are marked where they are written
 		std::vector<double> distortionParams;
-		if (ParseXMP::Value(document, "drone-dji:DewarpData", distortionParams)) {
+		if (ParseXMP::Value(document, (p + "DewarpData").c_str(), distortionParams)) {
 			Distortion.K1 = distortionParams[4];
 			Distortion.K2 = distortionParams[5];
 			Distortion.P1 = distortionParams[6];
@@ -2294,6 +2315,27 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 			SetField(FIELD_ID_Distortion_P2);
 			SetField(FIELD_ID_Distortion_K3);
 		}
+		// RTK accuracy: strictly gated by RtkFlag == 50 (RTK fixed solution).
+		// Non-fixed flags (e.g. 16 single-point, 34 float) can carry misleadingly tiny RtkStd* values.
+		uint32_t rtkFlag(0);
+		if (ParseXMP::Value(document, (p + "RtkFlag").c_str(), rtkFlag) && rtkFlag == 50) {
+			double stdLat(0), stdLon(0), stdHgt(0);
+			if (ParseXMP::Value(document, (p + "RtkStdLat").c_str(), stdLat) &&
+				ParseXMP::Value(document, (p + "RtkStdLon").c_str(), stdLon) &&
+				stdLat > 0.0 && stdLon > 0.0 &&
+				AssignPositiveFinite(GeoLocation.AccuracyXY, std::hypot(stdLat, stdLon)))
+				SetField(FIELD_ID_GeoLocation_AccuracyXY);
+			if (ParseXMP::Value(document, (p + "RtkStdHgt").c_str(), stdHgt) &&
+				AssignPositiveFinite(GeoLocation.AccuracyZ, stdHgt))
+				SetField(FIELD_ID_GeoLocation_AccuracyZ);
+		}
+	};
+	if (0 == strcasecmp(Make.c_str(), "Autel Robotics") || 0 == strcasecmp(Make.c_str(), "Autel")) {
+		// Autel drones write rdf:about="DJI Meta Data" with the drone: prefix (same schema as drone-dji:)
+		parseDrone("drone:", false);
+	} else
+	if (0 == strcasecmp(Make.c_str(), "DJI") || ParseXMP::IsAbout(document, "DJI Meta Data")) {
+		parseDrone("drone-dji:", true);
 	} else
 	if (0 == strcasecmp(Make.c_str(), "senseFly") || 0 == strcasecmp(Make.c_str(), "Sentera")) {
 		SetFieldIf(FIELD_ID_GeoLocation_RollDegree, ParseXMP::Value(document, "Camera:Roll", GeoLocation.RollDegree));
@@ -2302,8 +2344,6 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 			GeoLocation.PitchDegree = Tools::NormD180(GeoLocation.PitchDegree-90.0);
 		}
 		SetFieldIf(FIELD_ID_GeoLocation_YawDegree, ParseXMP::Value(document, "Camera:Yaw", GeoLocation.YawDegree));
-		SetFieldIf(FIELD_ID_GeoLocation_AccuracyXY, ParseXMP::Value(document, "Camera:GPSXYAccuracy", GeoLocation.AccuracyXY));
-		SetFieldIf(FIELD_ID_GeoLocation_AccuracyZ, ParseXMP::Value(document, "Camera:GPSZAccuracy", GeoLocation.AccuracyZ));
 	} else
 	if (0 == strcasecmp(Make.c_str(), "PARROT")) {
 		SetFieldIf(FIELD_ID_GeoLocation_RollDegree, ParseXMP::Value(document, "Camera:Roll", GeoLocation.RollDegree)) ||
@@ -2316,6 +2356,17 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 		SetFieldIf(FIELD_ID_GeoLocation_YawDegree, ParseXMP::Value(document, "Camera:Yaw", GeoLocation.YawDegree)) ||
 		SetFieldIf(FIELD_ID_GeoLocation_YawDegree, ParseXMP::Value(document, "drone-parrot:CameraYawDegree", GeoLocation.YawDegree));
 		SetFieldIf(FIELD_ID_GeoLocation_RelativeAltitude, ParseXMP::Value(document, "Camera:AboveGroundAltitude", GeoLocation.RelativeAltitude));
+	}
+	// Generic Camera namespace GPS accuracy fallback for any camera make when not yet set
+	if (!HasField(FIELD_ID_GeoLocation_AccuracyXY)) {
+		double accXY(0);
+		if (ParseXMP::Value(document, "Camera:GPSXYAccuracy", accXY) && AssignPositiveFinite(GeoLocation.AccuracyXY, accXY))
+			SetField(FIELD_ID_GeoLocation_AccuracyXY);
+	}
+	if (!HasField(FIELD_ID_GeoLocation_AccuracyZ)) {
+		double accZ(0);
+		if (ParseXMP::Value(document, "Camera:GPSZAccuracy", accZ) && AssignPositiveFinite(GeoLocation.AccuracyZ, accZ))
+			SetField(FIELD_ID_GeoLocation_AccuracyZ);
 	}
 	// Try parsing the XMP content for spherical (GPano) metadata.
 	// GPano:ProjectionType is parsed once, into the raw spec string; the existing numeric
