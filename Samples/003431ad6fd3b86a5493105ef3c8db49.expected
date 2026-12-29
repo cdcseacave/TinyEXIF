@@ -43,3 +43,4 @@ GeoLocation.PitchDegree -89.900002
 GeoLocation.YawDegree -179.600006
 GeoLocation.GPSDOP 0
 GeoLocation.GPSDifferential 0
+GeoLocation.RtkFlag 0

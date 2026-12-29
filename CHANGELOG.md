@@ -11,6 +11,45 @@ this project uses [Semantic Versioning](https://semver.org/).
      <version>" form as a transitional fallback, so a tag pushed before the
      rename still works -- but renaming first keeps this file accurate.) -->
 
+## [Unreleased] - 1.4.0
+
+### Added
+- **PNG container support**: `parseFrom()` reads `eXIf` (raw TIFF block) and uncompressed
+  `iTXt` (`XML:com.adobe.xmp`) chunks with IEEE 802.3 CRC-32 verification, overflow-safe length
+  checks, chunk-count/size caps, and skips image data (`IDAT`) without reading it.
+- **WebP container support**: `parseFrom()` reads `EXIF` (raw TIFF or `"Exif\0\0"`-prefixed) and
+  `XMP ` RIFF chunks with odd-length padding handling, overflow-safe length checks, chunk-count/size
+  caps, and skips image data without reading it.
+- **Standard EXIF GPS navigation tags**: `GeoLocation.GPSImgDirection` / `GPSImgDirectionRef`
+  (`0x0011`/`0x0010`), `GeoLocation.GPSTrack` / `GPSTrackRef` (`0x000F`/`0x000E`), and
+  `GeoLocation.GPSSpeed` (converted to m/s) / `GPSSpeedRef` (`0x000D`/`0x000C`, defaulting to `'K'`),
+  with `hasImgDirection()`, `hasTrack()`, and `hasGPSSpeed()`.
+- **RTK flag and shutter type**: `GeoLocation.RtkFlag` (`drone-dji:RtkFlag` / `drone:RtkFlag`, with
+  `hasRtkFlag()`) is now exposed whenever present (accuracy remains strictly gated by `RtkFlag == 50`);
+  `ShutterType` (`drone-dji:ShutterType` / `drone:ShutterType`) exposes `"Mechanical"` / `"Electronic"`.
+- **Pix4D `Camera:PerspectiveDistortion`** (`r1,r2,r3,t1,t2` mapped to `Distortion.K1,K2,K3,P1,P2`)
+  as a fallback when `DewarpData` is absent.
+- `FIELD_ID_GeoLocation_GPSImgDirection`, `FIELD_ID_GeoLocation_GPSImgDirectionRef`,
+  `FIELD_ID_GeoLocation_GPSSpeed`, `FIELD_ID_GeoLocation_GPSSpeedRef`,
+  `FIELD_ID_GeoLocation_GPSTrack`, `FIELD_ID_GeoLocation_GPSTrackRef`,
+  `FIELD_ID_GeoLocation_RtkFlag`, and `FIELD_ID_ShutterType`.
+
+### Fixed
+- **Autel XMP-before-EXIF segment order**: when `Make` is empty during XMP parsing in a JPEG,
+  detect Autel's `drone:` namespace attributes explicitly so it parses `drone:` instead of falling
+  into `drone-dji:`.
+- `ParseXMP::Parse(uint32_t)` now rejects leading `'+'` signs as well as `'-'`.
+- `DewarpData` and `Camera:PerspectiveDistortion` now share a strict comma-separated list parser
+  that rejects leading, doubled, and trailing commas, and verify vector bounds before indexing.
+- Documented `AccuracyXY` precedence: RTK fixed (`RtkFlag == 50`) always wins over EXIF
+  `GPSHPositioningError` and `Camera:GPSXYAccuracy`; otherwise whichever of those two is parsed
+  first wins (EXIF precedes XMP in TIFF, JPEG XL, PNG, and WebP).
+
+### Changed
+- Shared-library ABI version bumped from `2` to `3` (`TinyEXIF-3.dll` on Windows,
+  `libTinyEXIF.so.3` on Linux, `libTinyEXIF.3.dylib` on macOS) due to new members in `EXIFInfo`
+  and `EXIFInfo::Geolocation_t`.
+
 ## [Unreleased] - 1.3.1
 
 ### Added

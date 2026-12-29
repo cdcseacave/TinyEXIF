@@ -100,6 +100,7 @@ int main(int argc, const char** argv)
 	PrintEscaped("DateTimeDigitized ", imageEXIF.DateTimeDigitized);
 	PrintEscaped("SubSecTimeOriginal ", imageEXIF.SubSecTimeOriginal);
 	PrintEscaped("Copyright ", imageEXIF.Copyright);
+	PrintEscaped("ShutterType ", imageEXIF.ShutterType);
 	std::cout << "ExposureTime " << std::setprecision(10) << imageEXIF.ExposureTime << " s" << "\n";
 	std::cout << "FNumber " << imageEXIF.FNumber << "\n";
 	std::cout << "ExposureProgram " << imageEXIF.ExposureProgram << "\n";
@@ -168,6 +169,22 @@ int main(int argc, const char** argv)
 		std::cout << "GeoLocation.GPSAccuracy XY " << imageEXIF.GeoLocation.AccuracyXY << " m" << " Z " << imageEXIF.GeoLocation.AccuracyZ << " m" << "\n";
 	std::cout << "GeoLocation.GPSDOP " << imageEXIF.GeoLocation.GPSDOP << "\n";
 	std::cout << "GeoLocation.GPSDifferential " << imageEXIF.GeoLocation.GPSDifferential << "\n";
+	if (imageEXIF.GeoLocation.hasImgDirection()) {
+		std::cout << "GeoLocation.GPSImgDirection " << imageEXIF.GeoLocation.GPSImgDirection;
+		if (imageEXIF.HasField(TinyEXIF::FIELD_ID_GeoLocation_GPSImgDirectionRef) && imageEXIF.GeoLocation.GPSImgDirectionRef >= 0x20 && imageEXIF.GeoLocation.GPSImgDirectionRef <= 0x7e && imageEXIF.GeoLocation.GPSImgDirectionRef != '\\')
+			std::cout << " " << (char)imageEXIF.GeoLocation.GPSImgDirectionRef;
+		std::cout << "\n";
+	}
+	if (imageEXIF.GeoLocation.hasGPSSpeed())
+		std::cout << "GeoLocation.GPSSpeed " << imageEXIF.GeoLocation.GPSSpeed << " m/s\n";
+	if (imageEXIF.GeoLocation.hasTrack()) {
+		std::cout << "GeoLocation.GPSTrack " << imageEXIF.GeoLocation.GPSTrack;
+		if (imageEXIF.HasField(TinyEXIF::FIELD_ID_GeoLocation_GPSTrackRef) && imageEXIF.GeoLocation.GPSTrackRef >= 0x20 && imageEXIF.GeoLocation.GPSTrackRef <= 0x7e && imageEXIF.GeoLocation.GPSTrackRef != '\\')
+			std::cout << " " << (char)imageEXIF.GeoLocation.GPSTrackRef;
+		std::cout << "\n";
+	}
+	if (imageEXIF.GeoLocation.hasRtkFlag())
+		std::cout << "GeoLocation.RtkFlag " << imageEXIF.GeoLocation.RtkFlag << "\n";
 	PrintEscaped("GeoLocation.GPSMapDatum ", imageEXIF.GeoLocation.GPSMapDatum);
 	PrintEscaped("GeoLocation.GPSTimeStamp ", imageEXIF.GeoLocation.GPSTimeStamp);
 	PrintEscaped("GeoLocation.GPSDateStamp ", imageEXIF.GeoLocation.GPSDateStamp);

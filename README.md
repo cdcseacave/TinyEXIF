@@ -1,9 +1,9 @@
-# TinyEXIF: Tiny ISO-compliant C++ EXIF and XMP parsing library for JPEG, TIFF and JPEG XL
+# TinyEXIF: Tiny ISO-compliant C++ EXIF and XMP parsing library for JPEG, TIFF, JPEG XL, PNG and WebP
 
 ## Introduction
 
-TinyEXIF is a tiny, lightweight C++11 library for parsing the metadata inside JPEG, TIFF and
-JPEG XL files: EXIF, XMP, and the Multi-Picture Format index. EXIF parsing needs no third party
+TinyEXIF is a tiny, lightweight C++11 library for parsing the metadata inside JPEG, TIFF,
+JPEG XL, PNG and WebP files: EXIF, XMP, and the Multi-Picture Format index. EXIF parsing needs no third party
 dependency; XMP parsing needs the [TinyXML2](https://github.com/leethomason/tinyxml2) library. To
 use it, copy the two source files into your project, or build it with CMake, and pass the image file
 to the `EXIFInfo` class. Besides the common camera metadata (make and model, resolution, timestamps,
@@ -12,7 +12,7 @@ to extend with any missing EXIF or XMP field.
 
 ## Features
 
-- **Formats**: JPEG, TIFF, BigTIFF and JPEG XL, told apart by their first bytes.
+- **Formats**: JPEG, TIFF, BigTIFF, JPEG XL, PNG and WebP, told apart by their first bytes.
 - **Inputs**: a `std::istream`, of which the image data is not read; a memory buffer; your own
   `EXIFStream` or `EXIFSource` implementation; or a lone EXIF or XMP block, such as a HEIF or AVIF
   decoder returns.
@@ -86,6 +86,8 @@ The first bytes of the file tell its format, whatever its name:
 | TIFF, BigTIFF | the first IFD, its Exif and GPS IFDs, its XMP | the other pages, the generic SubIFDs |
 | JPEG XL container | the EXIF and XMP boxes, compressed ones [with your decoder](#jpeg-xl) | the other boxes |
 | JPEG XL bare codestream | nothing, as it can hold no metadata | |
+| PNG | the `eXIf` chunk and uncompressed `iTXt` (`XML:com.adobe.xmp`) chunks, CRC-32 verified | compressed `iTXt`/`zTXt`, `tEXt` |
+| WebP | the `EXIF` (raw TIFF or `"Exif\0\0"`-prefixed) and `XMP ` RIFF chunks | other chunks |
 | HEIF, AVIF | nothing from the file; the [blocks a decoder extracts](#metadata-blocks) are | the container |
 
 `EXIFInfo` parses from its constructor, or from `parseFrom()` on an existing object, which also
@@ -111,7 +113,7 @@ that can. `Fields` tells which metadata was found: `FIELD_EXIF`, `FIELD_XMP`, or
 | Return code | Meaning |
 | --- | --- |
 | `PARSE_SUCCESS` | EXIF and/or XMP were found and parsed |
-| `PARSE_INVALID_JPEG` | not a JPEG, TIFF or JPEG XL, or a JPEG with a broken segment before any metadata |
+| `PARSE_INVALID_JPEG` | not a JPEG, TIFF, JPEG XL, PNG or WebP, or a JPEG with a broken segment before any metadata |
 | `PARSE_UNKNOWN_BYTEALIGN` | the EXIF byte-order marker is neither `II` nor `MM` |
 | `PARSE_ABSENT_DATA` | the file holds no EXIF and no XMP |
 | `PARSE_CORRUPT_DATA` | EXIF or XMP was found but is corrupt |
@@ -320,6 +322,7 @@ properties that fill the same field.
 | `DateTime` | DateTime (0x0132), when the file was last changed | |
 | `DateTimeOriginal`, `DateTimeDigitized`, `SubSecTimeOriginal` | 0x9003, 0x9004, 0x9291 | |
 | `Copyright` | Copyright (0x8298) | |
+| `ShutterType` | | `drone-dji:ShutterType`, Autel `drone:ShutterType` (`"Mechanical"`, `"Electronic"`) |
 
 ### Exposure
 
@@ -361,9 +364,13 @@ properties that fill the same field.
 | `GPSMapDatum` | GPS tag 18 | |
 | `GPSDateStamp` | GPS tag 29, as `"YYYY:MM:DD"` | |
 | `GPSDifferential` | GPS tag 30 | |
-| `RollDegree`, `PitchDegree`, `YawDegree` | DJI MakerNote camera angles | `drone-dji:GimbalRollDegree`, `GimbalPitchDegree`, `GimbalYawDegree`; senseFly, Sentera and Parrot `Camera:Roll`, `Pitch`, `Yaw`, or Parrot `drone-parrot:CameraRollDegree`, `CameraPitchDegree`, `CameraYawDegree` |
-| `SpeedX`, `SpeedY`, `SpeedZ` | DJI MakerNote flight speed, in m/s | `drone-dji:FlightXSpeed`, `FlightYSpeed`, `FlightZSpeed` |
-| `AccuracyXY`, `AccuracyZ` | | senseFly and Sentera `Camera:GPSXYAccuracy`, `Camera:GPSZAccuracy` |
+| `GPSImgDirection`, `GPSImgDirectionRef` | GPS tags 17 and 16 (degrees `[0, 360]`, `'T'`/`'M'`) | |
+| `GPSSpeed`, `GPSSpeedRef` | GPS tags 13 and 12 (converted to m/s from `'K'` default, `'M'`, `'N'`) | |
+| `GPSTrack`, `GPSTrackRef` | GPS tags 15 and 14 (degrees `[0, 360]`, `'T'`/`'M'`) | |
+| `RtkFlag` | | `drone-dji:RtkFlag`, Autel `drone:RtkFlag` (`50` = RTK fixed) |
+| `RollDegree`, `PitchDegree`, `YawDegree` | DJI MakerNote camera angles | `drone-dji:GimbalRollDegree`, `GimbalPitchDegree`, `GimbalYawDegree`; Autel `drone:Gimbal*`; senseFly, Sentera and Parrot `Camera:Roll`, `Pitch`, `Yaw`, or Parrot `drone-parrot:CameraRollDegree`, `CameraPitchDegree`, `CameraYawDegree` |
+| `SpeedX`, `SpeedY`, `SpeedZ` | DJI MakerNote flight speed, in m/s | `drone-dji:FlightXSpeed`, `FlightYSpeed`, `FlightZSpeed`; Autel `drone:Flight*Speed` |
+| `AccuracyXY`, `AccuracyZ` | GPS tag 31 (`GPSHPositioningError`, XY only) | `drone-dji:RtkStdLon`/`Lat`/`Hgt` and Autel `drone:RtkStd*` (gated by `RtkFlag == 50`); generic `Camera:GPSXYAccuracy`, `Camera:GPSZAccuracy` fallback |
 
 A GPS receiver without a fix still writes the position tags, usually all zeros. When `GPSStatus`
 (GPS tag 9) is `V`, the measurement is void, so latitude, longitude and altitude are left absent
@@ -379,7 +386,7 @@ These come from DJI XMP, which is read when `Make` is `DJI` or the XMP is about 
 | --- | --- |
 | `Calibration.FocalLength`, `OpticalCenterX`, `OpticalCenterY` | `drone-dji:CalibratedFocalLength`, `CalibratedOpticalCenterX`, `CalibratedOpticalCenterY`, in pixels |
 | `Distortion.DewarpFlag` | `drone-dji:DewarpFlag`: 0 for a raw, distorted image; 1 once undistorted |
-| `Distortion.K1`, `K2`, `P1`, `P2`, `K3` | `drone-dji:DewarpData`, `"date;Fx,Fy,Cx,Cy,K1,K2,P1,P2,K3"` |
+| `Distortion.K1`, `K2`, `P1`, `P2`, `K3` | `drone-dji:DewarpData` / Autel `drone:DewarpData` (`"date;Fx,Fy,Cx,Cy,K1,K2,P1,P2,K3"`), or Pix4D `Camera:PerspectiveDistortion` (`"r1,r2,r3,t1,t2"` → `K1,K2,K3,P1,P2`) fallback |
 
 ### Spherical panoramas (`GPano`)
 
@@ -551,19 +558,18 @@ target_link_libraries(my_app PRIVATE TinyEXIF::TinyEXIF)
 On Windows, a program using TinyEXIF as a DLL needs `TINYEXIF_IMPORT` defined, which the CMake
 target does for you.
 
-**Version.** `TINYEXIF_VERSION_STRING` (`"1.3.0"`) and `TINYEXIF_VERSION`
-(major × 10000 + minor × 100 + patch, so `10300`) tell which features are available:
+**Version.** `TINYEXIF_VERSION_STRING` (`"1.4.0"`) and `TINYEXIF_VERSION`
+(major × 10000 + minor × 100 + patch, so `10400`) tell which features are available:
 
 ```cpp
-	#if TINYEXIF_VERSION >= 10300
-	// parseFrom() reads TIFF and JPEG XL files; HasField() needs 10100, MPImages 10200
+	#if TINYEXIF_VERSION >= 10400
+	// parseFrom() reads PNG and WebP too; HasField() needs 10100, MPImages 10200, TIFF/JXL 10300
 	#endif
 ```
 
-**Binary compatibility.** The shared library has ABI version 2 (`libTinyEXIF.so.2` on Linux,
-`libTinyEXIF.2.dylib` on macOS, `TinyEXIF-2.dll` with MSVC on Windows). Programs built with the
-header of 1.2.0 or later work with it; those built with an older one must be rebuilt, as
-`EXIFInfo` has a different layout.
+**Binary compatibility.** The shared library has ABI version 3 (`libTinyEXIF.so.3` on Linux,
+`libTinyEXIF.3.dylib` on macOS, `TinyEXIF-3.dll` with MSVC on Windows). Programs built with an
+earlier header must be rebuilt, as `EXIFInfo` and `Geolocation_t` have a different layout.
 
 ## Testing
 

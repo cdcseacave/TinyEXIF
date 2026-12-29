@@ -276,11 +276,76 @@ static Bytes MakeJPEG(const Bytes& tiff) {
 	return MakeJPEG(std::vector<Bytes>(1, EXIFSegment(tiff)));
 }
 
+static uint32_t PNGCRC32(const Bytes& type, const Bytes& data) {
+	uint32_t crc(0xffffffffu);
+	const auto feed = [&crc](const Bytes& buf) {
+		for (size_t i=0; i<buf.size(); ++i) {
+			crc ^= buf[i];
+			for (int b=0; b<8; ++b)
+				crc = (crc & 1u) ? ((crc >> 1) ^ 0xedb88320u) : (crc >> 1);
+		}
+	};
+	feed(type);
+	feed(data);
+	return crc ^ 0xffffffffu;
+}
+static Bytes MakePNGChunk(const std::string& type, const Bytes& data, bool badCRC=false) {
+	const Bytes typeBytes(Text(type));
+	Bytes chunk(Number(data.size(), 4, false));
+	Append(chunk, typeBytes);
+	Append(chunk, data);
+	uint32_t crc(PNGCRC32(typeBytes, data));
+	if (badCRC)
+		crc ^= 0x1u;
+	Append(chunk, Number(crc, 4, false));
+	return chunk;
+}
+static Bytes MakeITXtChunk(const std::string& keyword, uint8_t compFlag, const std::string& lang, const std::string& trans, const std::string& text, bool badCRC=false) {
+	Bytes data(Text(keyword));
+	data.push_back(0);
+	data.push_back(compFlag);
+	data.push_back(0); // compression method
+	Append(data, Text(lang));
+	data.push_back(0);
+	Append(data, Text(trans));
+	data.push_back(0);
+	Append(data, Text(text));
+	return MakePNGChunk("iTXt", data, badCRC);
+}
+static Bytes MakePNG(const std::vector<Bytes>& chunks) {
+	Bytes file({0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a});
+	Bytes ihdr(13, 0);
+	ihdr[3] = 1; ihdr[7] = 1; ihdr[8] = 8; ihdr[9] = 2; // 1x1 8-bit RGB
+	Append(file, MakePNGChunk("IHDR", ihdr));
+	for (size_t i=0; i<chunks.size(); ++i)
+		Append(file, chunks[i]);
+	Append(file, MakePNGChunk("IEND", Bytes()));
+	return file;
+}
+
+static Bytes MakeWebPChunk(const std::string& type, const Bytes& data, bool addPad=true) {
+	Bytes chunk(Text(type));
+	Append(chunk, Number(data.size(), 4, true));
+	Append(chunk, data);
+	if (addPad && (data.size() & 1u))
+		chunk.push_back(0);
+	return chunk;
+}
+static Bytes MakeWebP(const std::vector<Bytes>& chunks) {
+	Bytes body(Text("WEBP"));
+	for (size_t i=0; i<chunks.size(); ++i)
+		Append(body, chunks[i]);
+	Bytes file(Text("RIFF"));
+	Append(file, Number(body.size(), 4, true));
+	Append(file, body);
+	return file;
+}
+
 struct File {
 	std::string name;
 	Bytes data;
 };
-// One valid file per layout; all but the last two hold the metadata CheckCamera() expects
+// One valid file per layout; all but the last one hold the metadata CheckCamera() expects
 static std::vector<File> MakeFiles() {
 	std::vector<File> files;
 	const auto add = [&files](const std::string& name, const Bytes& data) {
@@ -291,13 +356,21 @@ static std::vector<File> MakeFiles() {
 	add("tiff MM", MakeTIFF(false, false));
 	add("bigtiff II", MakeTIFF(true, true));
 	add("bigtiff MM", MakeTIFF(false, true));
-	const Bytes exif(EXIFBox(MakeTIFF(true, false, false))), xml(Text(g_XMP)), image(64, 0xa5);
+	const Bytes rawTiff(MakeTIFF(true, false, false));
+	const Bytes exif(EXIFBox(rawTiff)), xml(Text(g_XMP)), image(64, 0xa5);
 	add("jxl", MakeJXL({MakeBox("jxlp", image), MakeBox("Exif", exif), MakeBox("xml ", xml), MakeBox("jxlp", image)}));
 	add("jxl xml first", MakeJXL({MakeBox("xml ", xml), MakeBox("Exif", exif), MakeBox("jxlc", image, SIZE_TO_END)}));
 	add("jxl last to end", MakeJXL({MakeBox("jxlc", image), MakeBox("xml ", xml), MakeBox("Exif", exif, SIZE_TO_END)}));
 	add("jxl 64-bit sizes", MakeJXL({MakeBox("jxlc", image, SIZE_64), MakeBox("Exif", exif, SIZE_64), MakeBox("xml ", xml, SIZE_64)}));
 	add("jxl other xml", MakeJXL({MakeBox("xml ", Text("<svg/>")), MakeBox("jumb", image), MakeBox("Exif", exif), MakeBox("xml ", xml)}));
 	add("jxl brob", MakeJXL({MakeBox("jxlc", image), MakeBrob("Exif", exif), MakeBrob("xml ", xml)}));
+	add("png", MakePNG({MakePNGChunk("IDAT", image), MakePNGChunk("eXIf", rawTiff), MakeITXtChunk("XML:com.adobe.xmp", 0, "", "", g_XMP)}));
+	add("png xmp first", MakePNG({MakeITXtChunk("XML:com.adobe.xmp", 0, "en", "XMP", g_XMP), MakePNGChunk("eXIf", rawTiff), MakePNGChunk("IDAT", image)}));
+	add("webp", MakeWebP({MakeWebPChunk("VP8 ", image), MakeWebPChunk("EXIF", rawTiff), MakeWebPChunk("XMP ", xml)}));
+	add("webp xmp first", MakeWebP({MakeWebPChunk("XMP ", xml), MakeWebPChunk("EXIF", rawTiff), MakeWebPChunk("VP8 ", image)}));
+	Bytes webpPrefixed(Marker());
+	Append(webpPrefixed, rawTiff);
+	add("webp exif prefix", MakeWebP({MakeWebPChunk("EXIF", webpPrefixed), MakeWebPChunk("XMP ", xml)}));
 	add("jpeg", MakeJPEG(MakeTIFF(false, false, false)));
 	add("jxl codestream", Bytes({0xff, 0x0a, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5}));
 	return files;
@@ -438,6 +511,115 @@ static void TestFormats(const std::vector<File>& files) {
 	// the metadata of the previous file is cleared even if the next one has none
 	Parse(files.front().data, info, "reuse");
 	CHECK(Parse(Text("\x89PNG\r\n"), info, "reuse") == PARSE_INVALID_JPEG && info.Make.empty() && info.Fields == FIELD_NA, "reuse");
+	CHECK(Parse(Text("RIFF\x04\x00\x00\x00WAVE"), info, "reuse wav") == PARSE_INVALID_JPEG && info.Make.empty() && info.Fields == FIELD_NA, "reuse wav");
+}
+
+static void TestPNG() {
+	// Verify test CRC helper against standard IEEE 802.3 vector ("123456789" -> 0xCBF43926)
+	CHECK(PNGCRC32(Text("1234"), Text("56789")) == 0xcbf43926u, "png crc vector");
+
+	const Bytes rawTiff(MakeTIFF(true, false, false));
+	EXIFInfo info;
+	// No metadata chunks
+	CHECK(Parse(MakePNG({MakePNGChunk("IDAT", Bytes(32, 0xaa))}), info, "png absent") == PARSE_ABSENT_DATA, "png absent");
+	// Bad CRC on first eXIf skipped; falls back to second valid eXIf
+	CHECK(Parse(MakePNG({MakePNGChunk("eXIf", rawTiff, true), MakePNGChunk("eXIf", rawTiff, false)}), info, "png bad crc fallback") == PARSE_SUCCESS, "png bad crc fallback");
+	CheckCamera(info, false, "png bad crc fallback");
+	// Only bad CRC -> corrupt
+	CHECK(Parse(MakePNG({MakePNGChunk("eXIf", rawTiff, true)}), info, "png only bad crc") == PARSE_CORRUPT_DATA && info.Fields == FIELD_NA, "png only bad crc");
+	// Large IDAT skipped without reading pixel bytes
+	const Bytes largeIDAT(MakePNG({MakePNGChunk("IDAT", Bytes(4*1024*1024, 0x55)), MakePNGChunk("eXIf", rawTiff)}));
+	TestSource idatSource(largeIDAT);
+	CHECK(info.parseFrom(idatSource) == PARSE_SUCCESS && idatSource.bytes < 2048, "png skip idat");
+	// High-bit chunk length (> 0x7fffffff) stops scan cleanly
+	Bytes badLen(MakePNG({}));
+	Bytes evilChunk(Number(0x80000001u, 4, false));
+	Append(evilChunk, Text("eXIf"));
+	Append(evilChunk, rawTiff);
+	Append(badLen, evilChunk);
+	CHECK(Parse(badLen, info, "png high bit len") == PARSE_ABSENT_DATA, "png high bit len");
+#ifndef TINYEXIF_NO_XMP_SUPPORT
+	// Compressed iTXt (flag=1) and unrelated keyword skipped; valid uncompressed XMP read
+	CHECK(Parse(MakePNG({
+		MakeITXtChunk("Description", 0, "", "", g_XMP),
+		MakeITXtChunk("XML:com.adobe.xmp", 1, "", "", g_XMP),
+		MakeITXtChunk("XML:com.adobe.xmp", 0, "", "", g_XMP, true),
+		MakePNGChunk("eXIf", rawTiff),
+		MakeITXtChunk("XML:com.adobe.xmp", 0, "en-US", "xmp", g_XMP)
+	}), info, "png itxt filtering") == PARSE_SUCCESS, "png itxt filtering");
+	CheckCamera(info, true, "png itxt filtering");
+	// Malformed iTXt (missing NUL terminators) rejected cleanly
+	Bytes badITXt(Text("XML:com.adobe.xmp"));
+	badITXt.push_back(0); badITXt.push_back(0); badITXt.push_back(0);
+	Append(badITXt, Text("no-nul-here-at-all"));
+	CHECK(Parse(MakePNG({MakePNGChunk("iTXt", badITXt)}), info, "png malformed itxt") == PARSE_CORRUPT_DATA, "png malformed itxt");
+	// Corrupt eXIf cleared before valid XMP (rdf:about='DJI Meta Data' so drone-dji: parses with empty Make)
+	const std::string djiXMP(XMP("<rdf:Description rdf:about='DJI Meta Data' xmlns:drone-dji='http://www.dji.com/drone-dji/1.0/' drone-dji:GimbalYawDegree='+12.5'/>"));
+	TIFFBuilder half(true, false);
+	Bytes partial(half.Finish(half.AddIFD({half.Ascii(0x010f, "Other"), half.Integer(0x8769, 4, 8)})));
+	partial.resize(partial.size() + 2);
+	partial[8] = 0xff;
+	CHECK(Parse(MakePNG({MakePNGChunk("eXIf", partial), MakeITXtChunk("XML:com.adobe.xmp", 0, "", "", djiXMP)}), info, "png corrupt exif with xmp") == PARSE_SUCCESS, "png corrupt exif with xmp");
+	CHECK(info.Fields == FIELD_XMP && info.Make.empty() && Near(info.GeoLocation.YawDegree, 12.5), "png corrupt exif cleared");
+	// Oversized XMP payload rejected, and oversized iTXt chunk rejected without reading payload
+	const Bytes overXML(MakePNG({MakeITXtChunk("XML:com.adobe.xmp", 0, "", "", std::string(1024*1024 + 100, ' '))}));
+	CHECK(Parse(overXML, info, "png xml over budget") == PARSE_CORRUPT_DATA && info.Fields == FIELD_NA, "png xml over budget");
+	const Bytes hugeXMP(MakePNG({MakeITXtChunk("XML:com.adobe.xmp", 0, "", "", std::string(1024*1024 + 5000, ' '))}));
+	TestSource hugeSource(hugeXMP);
+	CHECK(info.parseFrom(hugeSource) == PARSE_CORRUPT_DATA && hugeSource.bytes < 1024, "png huge xmp");
+#endif // TINYEXIF_NO_XMP_SUPPORT
+	// Chunk flood ends cleanly
+	std::vector<Bytes> floodChunks(70000, MakePNGChunk("tIME", Bytes(7, 0)));
+	const Bytes flood(MakePNG(floodChunks));
+	TestSource floodSource(flood);
+	CHECK(info.parseFrom(floodSource) == PARSE_ABSENT_DATA && floodSource.reads < 70000, "png chunk flood");
+}
+
+static void TestWebP() {
+	const Bytes rawTiff(MakeTIFF(true, false, false));
+	EXIFInfo info;
+	// No metadata chunks
+	CHECK(Parse(MakeWebP({MakeWebPChunk("VP8 ", Bytes(32, 0xaa))}), info, "webp absent") == PARSE_ABSENT_DATA, "webp absent");
+	// Odd-length chunk padded correctly before EXIF
+	CHECK(Parse(MakeWebP({MakeWebPChunk("VP8 ", Bytes(13, 0xbb), true), MakeWebPChunk("EXIF", rawTiff)}), info, "webp odd pad") == PARSE_SUCCESS, "webp odd pad");
+	CheckCamera(info, false, "webp odd pad");
+	// Odd-length final chunk with pad byte omitted
+	Bytes oddTiff(rawTiff);
+	if ((oddTiff.size() & 1u) == 0)
+		oddTiff.push_back(0);
+	CHECK(Parse(MakeWebP({MakeWebPChunk("EXIF", oddTiff, false)}), info, "webp omitted trailing pad") == PARSE_SUCCESS, "webp omitted trailing pad");
+	CheckCamera(info, false, "webp omitted trailing pad");
+	// riffSize < 4 rejected as corrupt
+	Bytes badRiff(Text("RIFF"));
+	Append(badRiff, Number(3, 4, true));
+	Append(badRiff, Text("WEBP"));
+	CHECK(Parse(badRiff, info, "webp tiny riffSize") == PARSE_CORRUPT_DATA, "webp tiny riffSize");
+	// Large VP8 skipped without reading pixel bytes
+	const Bytes largeVP8(MakeWebP({MakeWebPChunk("VP8 ", Bytes(4*1024*1024, 0x55)), MakeWebPChunk("EXIF", rawTiff)}));
+	TestSource vp8Source(largeVP8);
+	CHECK(info.parseFrom(vp8Source) == PARSE_SUCCESS && vp8Source.bytes < 2048, "webp skip vp8");
+	// Corrupt first EXIF cleared; falls back to second valid EXIF
+	TIFFBuilder half(true, false);
+	Bytes partial(half.Finish(half.AddIFD({half.Ascii(0x010f, "Other"), half.Integer(0x8769, 4, 8)})));
+	partial.resize(partial.size() + 2);
+	partial[8] = 0xff;
+	CHECK(Parse(MakeWebP({MakeWebPChunk("EXIF", partial), MakeWebPChunk("EXIF", rawTiff)}), info, "webp corrupt exif fallback") == PARSE_SUCCESS, "webp corrupt exif fallback");
+	CheckCamera(info, false, "webp corrupt exif fallback");
+#ifndef TINYEXIF_NO_XMP_SUPPORT
+	// Corrupt EXIF cleared before valid XMP (odd-length XML, rdf:about='DJI Meta Data')
+	const std::string oddXMP(XMP("<rdf:Description rdf:about='DJI Meta Data' xmlns:drone-dji='http://www.dji.com/drone-dji/1.0/' drone-dji:GimbalYawDegree='+12.5'/>") + " ");
+	CHECK(Parse(MakeWebP({MakeWebPChunk("EXIF", partial), MakeWebPChunk("XMP ", Text(oddXMP))}), info, "webp corrupt exif with xmp") == PARSE_SUCCESS, "webp corrupt exif with xmp");
+	CHECK(info.Fields == FIELD_XMP && info.Make.empty() && Near(info.GeoLocation.YawDegree, 12.5), "webp corrupt exif cleared");
+	// Oversized XMP chunk rejected without reading
+	const Bytes hugeXMP(MakeWebP({MakeWebPChunk("XMP ", Bytes(1024*1024 + 1, ' '))}));
+	TestSource hugeSource(hugeXMP);
+	CHECK(info.parseFrom(hugeSource) == PARSE_CORRUPT_DATA && hugeSource.bytes < 1024, "webp huge xmp");
+#endif // TINYEXIF_NO_XMP_SUPPORT
+	// Chunk flood ends cleanly
+	std::vector<Bytes> floodChunks(70000, MakeWebPChunk("JUNK", Bytes(2, 0)));
+	const Bytes flood(MakeWebP(floodChunks));
+	TestSource floodSource(flood);
+	CHECK(info.parseFrom(floodSource) == PARSE_ABSENT_DATA && floodSource.reads < 70000, "webp chunk flood");
 }
 
 static void TestTIFF() {
@@ -814,6 +996,7 @@ static std::string Describe(const EXIFInfo& info) {
 	const EXIFInfo::Geolocation_t& geo(info.GeoLocation);
 	add({geo.Latitude, geo.Longitude, geo.Altitude, (double)geo.AltitudeRef, geo.RelativeAltitude, geo.RollDegree, geo.PitchDegree, geo.YawDegree,
 		geo.SpeedX, geo.SpeedY, geo.SpeedZ, geo.AccuracyXY, geo.AccuracyZ, geo.GPSDOP, (double)geo.GPSDifferential,
+		geo.GPSImgDirection, (double)geo.GPSImgDirectionRef, geo.GPSSpeed, (double)geo.GPSSpeedRef, geo.GPSTrack, (double)geo.GPSTrackRef, (double)geo.RtkFlag,
 		geo.LatComponents.degrees, geo.LatComponents.minutes, geo.LatComponents.seconds, (double)geo.LatComponents.direction,
 		geo.LonComponents.degrees, geo.LonComponents.minutes, geo.LonComponents.seconds, (double)geo.LonComponents.direction});
 	const EXIFInfo::GPano_t& pano(info.GPano);
@@ -821,7 +1004,7 @@ static std::string Describe(const EXIFInfo& info) {
 		(double)pano.FullPanoWidthPixels, (double)pano.FullPanoHeightPixels, (double)pano.CroppedAreaLeftPixels, (double)pano.CroppedAreaTopPixels});
 	const EXIFInfo::MicroVideo_t& video(info.MicroVideo);
 	add({(double)video.HasMicroVideo, (double)video.MicroVideoVersion, (double)video.MicroVideoOffset, (double)video.HasMotionPhoto, (double)video.MotionPhotoLength});
-	addText({lens.Make, lens.Model, geo.GPSMapDatum, geo.GPSTimeStamp, geo.GPSDateStamp, pano.ProjectionType, video.MotionPhotoMime});
+	addText({info.ShutterType, lens.Make, lens.Model, geo.GPSMapDatum, geo.GPSTimeStamp, geo.GPSDateStamp, pano.ProjectionType, video.MotionPhotoMime});
 	for (size_t i=0; i<info.MPImages.size(); ++i) {
 		const EXIFInfo::MPImage_t& image(info.MPImages[i]);
 		add({(double)image.Type, (double)image.Format, (double)image.Flags, (double)image.Length, (double)image.Offset});
@@ -1148,8 +1331,8 @@ static Bytes MakeEXIFWithGPS(const std::string& make, const std::vector<TIFFBuil
 
 static void TestGPSAccuracy() {
 	// 1. Version macro check
-	CHECK(TINYEXIF_MAJOR_VERSION == 1 && TINYEXIF_MINOR_VERSION == 3 && TINYEXIF_PATCH_VERSION == 1, "version macros");
-	CHECK(TINYEXIF_VERSION == 10301 && std::string(TINYEXIF_VERSION_STRING) == "1.3.1", "version numeric/string");
+	CHECK(TINYEXIF_MAJOR_VERSION == 1 && TINYEXIF_MINOR_VERSION == 4 && TINYEXIF_PATCH_VERSION == 0, "version macros");
+	CHECK(TINYEXIF_VERSION == 10400 && std::string(TINYEXIF_VERSION_STRING) == "1.4.0", "version numeric/string");
 
 	EXIFInfo info;
 	// 2. DJI drone-dji: RTK fixed (RtkFlag == 50) accepted; hypot(0.03, 0.04) == 0.05
@@ -1168,7 +1351,7 @@ static void TestGPSAccuracy() {
 	CHECK(info.GeoLocation.hasAccuracy() && Near(info.GeoLocation.AccuracyXY, 0.05) && Near(info.GeoLocation.AccuracyZ, 0.08), "dji rtk 50 ws values");
 
 	// 3. DJI drone-dji: non-fixed / malformed RtkFlag rejected even with tiny RtkStd*
-	const char* const badFlags[] = {"0", "16", "34", "49", "51", "-50", "50.0", "50x", "", "fixed"};
+	const char* const badFlags[] = {"0", "16", "34", "49", "51", "-50", "+50", "50.0", "50x", "", "fixed"};
 	for (size_t i=0; i<sizeof(badFlags)/sizeof(badFlags[0]); ++i) {
 		const std::string xmp(XMP(
 			std::string("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='") + badFlags[i] +
@@ -1177,6 +1360,12 @@ static void TestGPSAccuracy() {
 		CHECK(!info.GeoLocation.hasAccuracy() && !info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && !info.HasField(FIELD_ID_GeoLocation_AccuracyZ), std::string("dji reject flag ") + badFlags[i]);
 		CHECK(info.GeoLocation.AccuracyXY == 0.0 && info.GeoLocation.AccuracyZ == 0.0, std::string("dji zero acc ") + badFlags[i]);
 	}
+	// Leading '+' rejected for uint32_t / uint16_t fields (e.g. "+50" RtkFlag, "+6" Orientation)
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='+50' tiff:Orientation='+6' drone-dji:DewarpFlag='+1'/>")), info, "reject leading plus") == PARSE_SUCCESS, "reject leading plus");
+	CHECK(!info.GeoLocation.hasRtkFlag() && !info.HasField(FIELD_ID_Orientation) && !info.Distortion.hasDewarpFlag(), "reject leading plus absent");
+	// DewarpData trailing comma rejected
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:DewarpData='2025-01-01;3000,3000,0,0,-0.1,0.02,0.001,-0.002,0.003,'/>")), info, "dewarp trailing comma") == PARSE_SUCCESS, "dewarp trailing comma");
+	CHECK(!info.Distortion.hasDistortion() && !info.HasField(FIELD_ID_Distortion_K1), "dewarp trailing comma rejected");
 	// Missing RtkFlag rejected
 	const std::string djiNoFlag(XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkStdLat='0.01' drone-dji:RtkStdLon='0.01' drone-dji:RtkStdHgt='0.02'/>"));
 	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, djiNoFlag), info, "dji no flag") == PARSE_SUCCESS, "dji no flag");
@@ -1279,6 +1468,129 @@ static void TestGPSAccuracy() {
 	const std::string rtkHugeFinite(XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='50' drone-dji:RtkStdLat='1e200' drone-dji:RtkStdLon='1e200' drone-dji:RtkStdHgt='1e200'/>"));
 	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, rtkHugeFinite), info, "rtk huge finite") == PARSE_SUCCESS, "rtk huge finite");
 	CHECK(info.GeoLocation.hasAccuracy() && std::isfinite(info.GeoLocation.AccuracyXY), "rtk huge finite accepted");
+
+	// 8. Autel JPEG with XMP segment BEFORE EXIF segment (Make is still empty during XMP parse)
+	const std::string autelXMP(XMP(
+		"<rdf:Description rdf:about='DJI Meta Data' xmlns:drone='http://www.dji.com/drone-dji/1.0/' "
+		"drone:AbsoluteAltitude='+250.5' drone:RelativeAltitude='+45.25' "
+		"drone:GimbalRollDegree='1.25' drone:GimbalPitchDegree='-75.5' drone:GimbalYawDegree='-120.0' "
+		"drone:FlightXSpeed='-1.5' drone:FlightYSpeed='2.5' drone:FlightZSpeed='0.5' "
+		"drone:ShutterType='Electronic' "
+		"drone:RtkFlag='50' drone:RtkStdLat='0.03' drone:RtkStdLon='0.04' drone:RtkStdHgt='0.06'/>"));
+	const Bytes xmpSeg(MakeSegment(0xe1, Text(std::string("http://ns.adobe.com/xap/1.0/\0", 29) + autelXMP)));
+	const Bytes autelExifSeg(EXIFSegment(MakeEXIFWithGPS("Autel Robotics", {tb.Rationals(0x001F, {25, 10})})));
+	CHECK(Parse(MakeJPEG(std::vector<Bytes>({xmpSeg, autelExifSeg})), info, "autel xmp before exif") == PARSE_SUCCESS, "autel xmp before exif");
+	CHECK(Near(info.GeoLocation.YawDegree, -120.0) && Near(info.GeoLocation.RelativeAltitude, 45.25), "autel xmp before exif pose");
+	CHECK(Near(info.GeoLocation.SpeedX, -1.5) && info.ShutterType == "Electronic", "autel xmp before exif extra");
+	CHECK(info.GeoLocation.hasRtkFlag() && info.GeoLocation.RtkFlag == 50, "autel xmp before exif rtkflag");
+	CHECK(info.GeoLocation.hasAccuracy() && Near(info.GeoLocation.AccuracyXY, 0.05) && Near(info.GeoLocation.AccuracyZ, 0.06), "autel xmp before exif rtk wins");
+
+	// 9. JPEG XMP-before-EXIF precedence: first-parsed wins between Camera:GPSXYAccuracy and GPSHPositioningError
+	const Bytes camAccSeg(MakeSegment(0xe1, Text(std::string("http://ns.adobe.com/xap/1.0/\0", 29) + camAcc)));
+	const Bytes herrExifSeg(EXIFSegment(MakeEXIFWithGPS("TestCam", {tb.Rationals(0x001F, {25, 10})})));
+	CHECK(Parse(MakeJPEG(std::vector<Bytes>({camAccSeg, herrExifSeg})), info, "camAcc before herr") == PARSE_SUCCESS, "camAcc before herr");
+	CHECK(Near(info.GeoLocation.AccuracyXY, 0.12) && Near(info.GeoLocation.AccuracyZ, 0.24), "camAcc before herr vals");
+	CHECK(Parse(MakeJPEG(std::vector<Bytes>({herrExifSeg, camAccSeg})), info, "herr before camAcc") == PARSE_SUCCESS, "herr before camAcc");
+	CHECK(Near(info.GeoLocation.AccuracyXY, 2.5) && Near(info.GeoLocation.AccuracyZ, 0.24), "herr before camAcc vals");
+}
+
+static void TestPhotogrammetryTags() {
+	EXIFInfo info;
+	TIFFBuilder tb(true, false);
+
+	// FieldName alignment sanity for 1.4.0 fields
+	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_GPSImgDirection)) == "GeoLocation.GPSImgDirection", "field name imgdir");
+	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_GPSImgDirectionRef)) == "GeoLocation.GPSImgDirectionRef", "field name imgdir ref");
+	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_GPSSpeed)) == "GeoLocation.GPSSpeed", "field name speed");
+	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_GPSSpeedRef)) == "GeoLocation.GPSSpeedRef", "field name speed ref");
+	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_GPSTrack)) == "GeoLocation.GPSTrack", "field name track");
+	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_GPSTrackRef)) == "GeoLocation.GPSTrackRef", "field name track ref");
+	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_RtkFlag)) == "GeoLocation.RtkFlag", "field name rtkflag");
+	CHECK(std::string(FieldName(FIELD_ID_ShutterType)) == "ShutterType", "field name shuttertype");
+
+	// GPSImgDirection + Ref, GPSTrack + Ref, GPSSpeed + Ref (K, M, N, default, unknown, ref-after-speed)
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
+		tb.Ascii(0x000C, "K"),
+		tb.Rationals(0x000D, {36, 1}),
+		tb.Ascii(0x000E, "T"),
+		tb.Rationals(0x000F, {12345, 100}),
+		tb.Ascii(0x0010, "M"),
+		tb.Rationals(0x0011, {2705, 10}),
+	}), info, "gps extra K") == PARSE_SUCCESS, "gps extra K");
+	CHECK(info.GeoLocation.hasGPSSpeed() && info.GeoLocation.GPSSpeedRef == 'K' && Near(info.GeoLocation.GPSSpeed, 10.0), "gps speed K->m/s");
+	CHECK(info.GeoLocation.hasTrack() && info.GeoLocation.GPSTrackRef == 'T' && Near(info.GeoLocation.GPSTrack, 123.45), "gps track");
+	CHECK(info.GeoLocation.hasImgDirection() && info.GeoLocation.GPSImgDirectionRef == 'M' && Near(info.GeoLocation.GPSImgDirection, 270.5), "gps imgdir");
+
+	// Miles per hour (M) and Knots (N), including GPSSpeed BEFORE GPSSpeedRef
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
+		tb.Rationals(0x000D, {10, 1}),
+		tb.Ascii(0x000C, "M"),
+	}), info, "gps speed M after") == PARSE_SUCCESS, "gps speed M after");
+	CHECK(info.GeoLocation.hasGPSSpeed() && Near(info.GeoLocation.GPSSpeed, 4.4704), "gps speed M->m/s");
+
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
+		tb.Rationals(0x000D, {3600, 1852}),
+		tb.Ascii(0x000C, "N"),
+	}), info, "gps speed N") == PARSE_SUCCESS, "gps speed N");
+	CHECK(info.GeoLocation.hasGPSSpeed() && Near(info.GeoLocation.GPSSpeed, 1.0), "gps speed N->m/s");
+
+	// Missing GPSSpeedRef defaults to 'K'; zero speed is valid
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {tb.Rationals(0x000D, {0, 1})}), info, "gps speed 0") == PARSE_SUCCESS, "gps speed 0");
+	CHECK(info.GeoLocation.hasGPSSpeed() && info.GeoLocation.GPSSpeed == 0.0, "gps speed 0 present");
+	CHECK(!info.HasField(FIELD_ID_GeoLocation_GPSSpeedRef), "gps speed ref absent");
+
+	// Unknown GPSSpeedRef leaves GPSSpeed absent; out-of-range angles & negative speed rejected
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
+		tb.Ascii(0x000C, "X"),
+		tb.Rationals(0x000D, {10, 1}),
+		tb.Rationals(0x000F, {361, 1}),
+		tb.Rationals(0x0011, {400, 1}),
+	}), info, "gps extra invalid") == PARSE_SUCCESS, "gps extra invalid");
+	CHECK(!info.GeoLocation.hasGPSSpeed() && !info.GeoLocation.hasTrack() && !info.GeoLocation.hasImgDirection(), "gps extra invalid rejected");
+
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
+		{0x000D, 10, 1, Bytes({0xfb, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00})},
+		{0x0011, 10, 1, Bytes({0xfb, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00})},
+	}), info, "gps extra negative") == PARSE_SUCCESS, "gps extra negative");
+	CHECK(!info.GeoLocation.hasGPSSpeed() && !info.GeoLocation.hasImgDirection(), "gps extra negative rejected");
+
+	// RtkFlag exposed for non-fixed values too (0, 16, 34, 50) while accuracy stays gated to 50
+	const uint32_t flags[] = {0, 16, 34, 50};
+	for (size_t i=0; i<sizeof(flags)/sizeof(flags[0]); ++i) {
+		const std::string xmp(XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='" + std::to_string(flags[i]) +
+			"' drone-dji:RtkStdLat='0.03' drone-dji:RtkStdLon='0.04' drone-dji:RtkStdHgt='0.05'/>"));
+		CHECK(Parse(MakeEXIFWithGPS("DJI", {}, xmp), info, "rtkflag " + std::to_string(flags[i])) == PARSE_SUCCESS, "rtkflag");
+		CHECK(info.GeoLocation.hasRtkFlag() && info.GeoLocation.RtkFlag == flags[i], "rtkflag value");
+		CHECK(info.GeoLocation.hasAccuracy() == (flags[i] == 50), "rtkflag gates accuracy");
+	}
+
+	// ShutterType (DJI)
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:ShutterType='Mechanical'/>")), info, "shuttertype dji") == PARSE_SUCCESS, "shuttertype dji");
+	CHECK(info.HasField(FIELD_ID_ShutterType) && info.ShutterType == "Mechanical", "shuttertype dji val");
+	// Empty ShutterType ignored
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:ShutterType=''/>")), info, "shuttertype empty") == PARSE_SUCCESS, "shuttertype empty");
+	CHECK(!info.HasField(FIELD_ID_ShutterType) && info.ShutterType.empty(), "shuttertype empty absent");
+
+	// Pix4D Camera:PerspectiveDistortion ("r1,r2,r3,t1,t2" -> K1,K2,K3,P1,P2)
+	const std::string p4d(XMP(
+		"<rdf:Description rdf:about='' xmlns:Camera='http://pix4d.com/camera/1.0' Camera:PerspectiveDistortion='bad,list'/>"
+		"<rdf:Description rdf:about='' Camera:PerspectiveDistortion='0.1,-0.2,0.3,0.01,-0.02'/>"));
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {}, p4d), info, "pix4d distortion") == PARSE_SUCCESS, "pix4d distortion");
+	CHECK(info.Distortion.hasDistortion() && Near(info.Distortion.K1, 0.1) && Near(info.Distortion.K2, -0.2) &&
+		Near(info.Distortion.K3, 0.3) && Near(info.Distortion.P1, 0.01) && Near(info.Distortion.P2, -0.02), "pix4d distortion order");
+	// Trailing comma / wrong count rejected
+	const char* const badP4d[] = {"0.1,-0.2,0.3,0.01,-0.02,", "0.1,-0.2,0.3,0.01", "0.1,-0.2,0.3,0.01,-0.02,0.0", "0.1,nan,0.3,0.01,-0.02"};
+	for (size_t i=0; i<sizeof(badP4d)/sizeof(badP4d[0]); ++i) {
+		const std::string bad(XMP(std::string("<rdf:Description rdf:about='' Camera:PerspectiveDistortion='") + badP4d[i] + "'/>"));
+		CHECK(Parse(MakeEXIFWithGPS("TestCam", {}, bad), info, std::string("bad pix4d ") + badP4d[i]) == PARSE_SUCCESS, "bad pix4d");
+		CHECK(!info.Distortion.hasDistortion(), std::string("bad pix4d rejected ") + badP4d[i]);
+	}
+	// DJI DewarpData takes precedence over Camera:PerspectiveDistortion
+	const std::string bothDist(XMP(
+		"<rdf:Description rdf:about='DJI Meta Data' drone-dji:DewarpData='2025-01-01;3000,3000,0,0,-0.1,0.02,0.001,-0.002,0.003' "
+		"Camera:PerspectiveDistortion='0.9,0.9,0.9,0.9,0.9'/>"));
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, bothDist), info, "dewarp over pix4d") == PARSE_SUCCESS, "dewarp over pix4d");
+	CHECK(Near(info.Distortion.K1, -0.1) && Near(info.Distortion.K3, 0.003) && Near(info.Distortion.P1, 0.001), "dewarp over pix4d vals");
 }
 #endif // TINYEXIF_NO_XMP_SUPPORT
 
@@ -1454,6 +1766,8 @@ int main(int argc, const char** argv) {
 	TestBlocks();
 	TestCompressed();
 	TestJXLBoxes();
+	TestPNG();
+	TestWebP();
 	TestStreams();
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 	TestXMPDescriptions();
@@ -1461,6 +1775,7 @@ int main(int argc, const char** argv) {
 	TestXMPFormats();
 	TestXMPLimits();
 	TestGPSAccuracy();
+	TestPhotogrammetryTags();
 #endif // TINYEXIF_NO_XMP_SUPPORT
 	TestCorruptions(files);
 	std::printf("%u checks, %u failures\n", g_checks, g_failures);

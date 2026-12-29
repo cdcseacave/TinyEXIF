@@ -36,4 +36,5 @@ GeoLocation.Altitude 2 m
 GeoLocation.AltitudeRef 0
 GeoLocation.GPSDOP 0
 GeoLocation.GPSDifferential 0
+GeoLocation.GPSImgDirection 24.54321289 T
 GeoLocation.GPSTimeStamp 22 47 49
