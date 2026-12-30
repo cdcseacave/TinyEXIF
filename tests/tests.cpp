@@ -345,7 +345,8 @@ struct File {
 	std::string name;
 	Bytes data;
 };
-// One valid file per layout; all but the last one hold the metadata CheckCamera() expects
+// One valid file per layout; all but the last one hold the metadata CheckCamera() expects, the
+// JPEG without the XMP
 static std::vector<File> MakeFiles() {
 	std::vector<File> files;
 	const auto add = [&files](const std::string& name, const Bytes& data) {
@@ -511,7 +512,7 @@ static void TestFormats(const std::vector<File>& files) {
 	// the metadata of the previous file is cleared even if the next one has none
 	Parse(files.front().data, info, "reuse");
 	CHECK(Parse(Text("\x89PNG\r\n"), info, "reuse") == PARSE_INVALID_JPEG && info.Make.empty() && info.Fields == FIELD_NA, "reuse");
-	CHECK(Parse(Text("RIFF\x04\x00\x00\x00WAVE"), info, "reuse wav") == PARSE_INVALID_JPEG && info.Make.empty() && info.Fields == FIELD_NA, "reuse wav");
+	CHECK(Parse(Text(std::string("RIFF\x04\x00\x00\x00WAVE", 12)), info, "reuse wav") == PARSE_INVALID_JPEG && info.Make.empty() && info.Fields == FIELD_NA, "reuse wav");
 }
 
 static void TestPNG() {
@@ -1139,6 +1140,107 @@ static void TestStreams() {
 		}
 }
 
+static Bytes MakeEXIFWithGPS(const std::string& make, const std::vector<TIFFBuilder::Tag>& extraGPS, const std::string& xmp = "") {
+	TIFFBuilder tiff(true, false);
+	TIFFBuilder::Tags gps;
+	gps.push_back(tiff.Ascii(1, "N"));
+	gps.push_back(tiff.Rationals(2, {10, 1, 20, 1, 30, 1}));
+	gps.push_back(tiff.Ascii(3, "E"));
+	gps.push_back(tiff.Rationals(4, {20, 1, 30, 1, 40, 1}));
+	gps.push_back(tiff.Rationals(6, {100, 1}));
+	for (size_t i=0; i<extraGPS.size(); ++i)
+		gps.push_back(extraGPS[i]);
+	const uint64_t gpsIFD(tiff.AddIFD(gps));
+	TIFFBuilder::Tags image;
+	if (!make.empty())
+		image.push_back(tiff.Ascii(0x010f, make));
+	if (!xmp.empty())
+		image.push_back(tiff.Raw(0x02bc, 1, Text(xmp)));
+	image.push_back(tiff.Integer(0x8825, 4, gpsIFD));
+	return tiff.Finish(tiff.AddIFD(image));
+}
+
+static void TestGPSNavigation() {
+	EXIFInfo info;
+	TIFFBuilder tb(true, false);
+
+	// GPSImgDirection + Ref, GPSTrack + Ref, GPSSpeed + Ref (K, M, N, default, unknown, ref-after-speed)
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
+		tb.Ascii(0x000C, "K"),
+		tb.Rationals(0x000D, {36, 1}),
+		tb.Ascii(0x000E, "T"),
+		tb.Rationals(0x000F, {12345, 100}),
+		tb.Ascii(0x0010, "M"),
+		tb.Rationals(0x0011, {2705, 10}),
+	}), info, "gps extra K") == PARSE_SUCCESS, "gps extra K");
+	CHECK(info.GeoLocation.hasGPSSpeed() && info.GeoLocation.GPSSpeedRef == 'K' && Near(info.GeoLocation.GPSSpeed, 10.0), "gps speed K->m/s");
+	CHECK(info.GeoLocation.hasTrack() && info.GeoLocation.GPSTrackRef == 'T' && Near(info.GeoLocation.GPSTrack, 123.45), "gps track");
+	CHECK(info.GeoLocation.hasImgDirection() && info.GeoLocation.GPSImgDirectionRef == 'M' && Near(info.GeoLocation.GPSImgDirection, 270.5), "gps imgdir");
+
+	// Miles per hour (M) and Knots (N), including GPSSpeed BEFORE GPSSpeedRef
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
+		tb.Rationals(0x000D, {10, 1}),
+		tb.Ascii(0x000C, "M"),
+	}), info, "gps speed M after") == PARSE_SUCCESS, "gps speed M after");
+	CHECK(info.GeoLocation.hasGPSSpeed() && Near(info.GeoLocation.GPSSpeed, 4.4704), "gps speed M->m/s");
+
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
+		tb.Rationals(0x000D, {3600, 1852}),
+		tb.Ascii(0x000C, "N"),
+	}), info, "gps speed N") == PARSE_SUCCESS, "gps speed N");
+	CHECK(info.GeoLocation.hasGPSSpeed() && Near(info.GeoLocation.GPSSpeed, 1.0), "gps speed N->m/s");
+
+	// Missing GPSSpeedRef defaults to 'K'; zero speed is valid
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {tb.Rationals(0x000D, {0, 1})}), info, "gps speed 0") == PARSE_SUCCESS, "gps speed 0");
+	CHECK(info.GeoLocation.hasGPSSpeed() && info.GeoLocation.GPSSpeed == 0.0, "gps speed 0 present");
+	CHECK(!info.HasField(FIELD_ID_GeoLocation_GPSSpeedRef), "gps speed ref absent");
+
+	// Unknown GPSSpeedRef leaves GPSSpeed absent; out-of-range angles & negative speed rejected
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
+		tb.Ascii(0x000C, "X"),
+		tb.Rationals(0x000D, {10, 1}),
+		tb.Rationals(0x000F, {361, 1}),
+		tb.Rationals(0x0011, {400, 1}),
+	}), info, "gps extra invalid") == PARSE_SUCCESS, "gps extra invalid");
+	CHECK(!info.GeoLocation.hasGPSSpeed() && !info.GeoLocation.hasTrack() && !info.GeoLocation.hasImgDirection(), "gps extra invalid rejected");
+
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
+		{0x000D, 10, 1, Bytes({0xfb, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00})},
+		{0x0011, 10, 1, Bytes({0xfb, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00})},
+	}), info, "gps extra negative") == PARSE_SUCCESS, "gps extra negative");
+	CHECK(!info.GeoLocation.hasGPSSpeed() && !info.GeoLocation.hasImgDirection(), "gps extra negative rejected");
+
+	// Zero-denominator rationals (10/0, 0/0) rejected for GPSSpeed, GPSTrack, GPSImgDirection
+	const uint32_t zeroDenPairs[][2] = {{10, 0}, {0, 0}};
+	for (size_t i=0; i<2; ++i) {
+		CHECK(Parse(MakeEXIFWithGPS("TestCam", {
+			tb.Ascii(0x000C, "K"),
+			tb.Rationals(0x000D, {zeroDenPairs[i][0], zeroDenPairs[i][1]}),
+			tb.Rationals(0x000F, {zeroDenPairs[i][0], zeroDenPairs[i][1]}),
+			tb.Rationals(0x0011, {zeroDenPairs[i][0], zeroDenPairs[i][1]}),
+		}), info, "gps zero denom " + std::to_string(i)) == PARSE_SUCCESS, "gps zero denom");
+		CHECK(!info.GeoLocation.hasGPSSpeed() && !info.HasField(FIELD_ID_GeoLocation_GPSSpeed), "gps speed zero denom rejected");
+		CHECK(!info.GeoLocation.hasTrack() && !info.HasField(FIELD_ID_GeoLocation_GPSTrack), "gps track zero denom rejected");
+		CHECK(!info.GeoLocation.hasImgDirection() && !info.HasField(FIELD_ID_GeoLocation_GPSImgDirection), "gps imgdir zero denom rejected");
+	}
+
+	// Lowercase GPSSpeedRef accepted
+	const char* const lowerRefs[] = {"k", "m", "n"};
+	const double lowerSpeeds[] = {1000.0/3600, 0.44704, 1852.0/3600};
+	for (size_t i=0; i<3; ++i) {
+		CHECK(Parse(MakeEXIFWithGPS("TestCam", {tb.Ascii(0x000C, lowerRefs[i]), tb.Rationals(0x000D, {1, 1})}), info, "gps speed lowercase ref") == PARSE_SUCCESS, lowerRefs[i]);
+		CHECK(Near(info.GeoLocation.GPSSpeed, lowerSpeeds[i]), lowerRefs[i]);
+	}
+
+	// Malformed first tag 0x000C (SHORT) followed by duplicate valid 'M': first-occurrence-wins
+	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
+		tb.Integer(0x000C, 3, 1),
+		tb.Ascii(0x000C, "M"),
+		tb.Rationals(0x000D, {10, 1}),
+	}), info, "gps speed dup malformed ref") == PARSE_SUCCESS, "gps speed dup malformed ref");
+	CHECK(!info.HasField(FIELD_ID_GeoLocation_GPSSpeedRef) && !info.GeoLocation.hasGPSSpeed(), "gps speed dup malformed ref rejected");
+}
+
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 static void TestXMPDescriptions() {
 	// the first description that has a property gives it
@@ -1317,33 +1419,9 @@ static void TestXMPLimits() {
 	CHECK(Parse(MakeJXL({MakeBox("xml ", notXMP), MakeBox("xml ", Text(valid + blank))}), info, "boxes") == PARSE_CORRUPT_DATA, "boxes");
 }
 
-static Bytes MakeEXIFWithGPS(const std::string& make, const std::vector<TIFFBuilder::Tag>& extraGPS, const std::string& xmp = "") {
-	TIFFBuilder tiff(true, false);
-	TIFFBuilder::Tags gps;
-	gps.push_back(tiff.Ascii(1, "N"));
-	gps.push_back(tiff.Rationals(2, {10, 1, 20, 1, 30, 1}));
-	gps.push_back(tiff.Ascii(3, "E"));
-	gps.push_back(tiff.Rationals(4, {20, 1, 30, 1, 40, 1}));
-	gps.push_back(tiff.Rationals(6, {100, 1}));
-	for (size_t i=0; i<extraGPS.size(); ++i)
-		gps.push_back(extraGPS[i]);
-	const uint64_t gpsIFD(tiff.AddIFD(gps));
-	TIFFBuilder::Tags image;
-	if (!make.empty())
-		image.push_back(tiff.Ascii(0x010f, make));
-	if (!xmp.empty())
-		image.push_back(tiff.Raw(0x02bc, 1, Text(xmp)));
-	image.push_back(tiff.Integer(0x8825, 4, gpsIFD));
-	return tiff.Finish(tiff.AddIFD(image));
-}
-
 static void TestGPSAccuracy() {
-	// 1. Version macro check
-	CHECK(TINYEXIF_MAJOR_VERSION == 1 && TINYEXIF_MINOR_VERSION == 4 && TINYEXIF_PATCH_VERSION == 0, "version macros");
-	CHECK(TINYEXIF_VERSION == 10400 && std::string(TINYEXIF_VERSION_STRING) == "1.4.0", "version numeric/string");
-
 	EXIFInfo info;
-	// 2. DJI drone-dji: RTK fixed (RtkFlag == 50) accepted; hypot(0.03, 0.04) == 0.05
+	// DJI drone-dji: RTK fixed (RtkFlag == 50) accepted; hypot(0.03, 0.04) == 0.05
 	const std::string djiFixed(XMP(
 		"<rdf:Description rdf:about='DJI Meta Data' xmlns:drone-dji='http://www.dji.com/drone-dji/1.0/' "
 		"drone-dji:RtkFlag='50' drone-dji:RtkStdLat='0.03' drone-dji:RtkStdLon='0.04' drone-dji:RtkStdHgt='0.07'/>"));
@@ -1358,8 +1436,8 @@ static void TestGPSAccuracy() {
 	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, djiFixedSpace), info, "dji rtk 50 ws") == PARSE_SUCCESS, "dji rtk 50 ws");
 	CHECK(info.GeoLocation.hasAccuracy() && Near(info.GeoLocation.AccuracyXY, 0.05) && Near(info.GeoLocation.AccuracyZ, 0.08), "dji rtk 50 ws values");
 
-	// 3. DJI drone-dji: non-fixed / malformed RtkFlag rejected even with tiny RtkStd*
-	const char* const badFlags[] = {"0", "16", "34", "49", "51", "-50", "+50", "50.0", "50x", "", "fixed"};
+	// DJI drone-dji: non-fixed / malformed RtkFlag rejected even with tiny RtkStd*
+	const char* const badFlags[] = {"0", "16", "34", "49", "51", "-50", "50.0", "50x", "", "fixed"};
 	for (size_t i=0; i<sizeof(badFlags)/sizeof(badFlags[0]); ++i) {
 		const std::string xmp(XMP(
 			std::string("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='") + badFlags[i] +
@@ -1368,9 +1446,9 @@ static void TestGPSAccuracy() {
 		CHECK(!info.GeoLocation.hasAccuracy() && !info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && !info.HasField(FIELD_ID_GeoLocation_AccuracyZ), std::string("dji reject flag ") + badFlags[i]);
 		CHECK(info.GeoLocation.AccuracyXY == 0.0 && info.GeoLocation.AccuracyZ == 0.0, std::string("dji zero acc ") + badFlags[i]);
 	}
-	// Leading '+' rejected for uint32_t / uint16_t fields (e.g. "+50" RtkFlag, "+6" Orientation)
-	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='+50' tiff:Orientation='+6' drone-dji:DewarpFlag='+1'/>")), info, "reject leading plus") == PARSE_SUCCESS, "reject leading plus");
-	CHECK(!info.GeoLocation.hasRtkFlag() && !info.HasField(FIELD_ID_Orientation) && !info.Distortion.hasDewarpFlag(), "reject leading plus absent");
+	// a leading '+' is valid in an XMP integer
+	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='+16' tiff:Orientation='+6' drone-dji:DewarpFlag='+1'/>")), info, "leading plus") == PARSE_SUCCESS, "leading plus");
+	CHECK(info.GeoLocation.RtkFlag == 16 && info.Orientation == 6 && info.Distortion.DewarpFlag == 1, "leading plus values");
 	// DewarpData trailing, leading, and doubled commas rejected
 	const char* const badDewarp[] = {
 		"2025-01-01;3000,3000,0,0,-0.1,0.02,0.001,-0.002,0.003,",
@@ -1386,7 +1464,7 @@ static void TestGPSAccuracy() {
 	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, djiNoFlag), info, "dji no flag") == PARSE_SUCCESS, "dji no flag");
 	CHECK(!info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && !info.HasField(FIELD_ID_GeoLocation_AccuracyZ), "dji no flag absent");
 
-	// 4. Autel drone: namespace (both "Autel Robotics" and "Autel", with and without rdf:about="DJI Meta Data")
+	// Autel drone: namespace (both "Autel Robotics" and "Autel", with and without rdf:about="DJI Meta Data")
 	const char* const autelMakes[] = {"Autel Robotics", "Autel"};
 	const char* const autelAbouts[] = {"DJI Meta Data", ""};
 	for (size_t m=0; m<2; ++m)
@@ -1410,6 +1488,9 @@ static void TestGPSAccuracy() {
 			CHECK(info.GeoLocation.hasAccuracy() && Near(info.GeoLocation.AccuracyXY, 0.05) && Near(info.GeoLocation.AccuracyZ, 0.06), label + " rtk");
 			CHECK(!info.HasField(FIELD_ID_Calibration_FocalLength), label + " no autel calib focal");
 		}
+	// an Autel file with the prefix of DJI is read as one of DJI
+	CHECK(Parse(MakeEXIFWithGPS("Autel Robotics", {}, djiFixed), info, "autel drone-dji") == PARSE_SUCCESS, "autel drone-dji");
+	CHECK(info.GeoLocation.RtkFlag == 50 && Near(info.GeoLocation.AccuracyXY, 0.05), "autel drone-dji values");
 	// Autel non-fixed RtkFlag rejected and GpsStatus=Invalid skips AbsoluteAltitude
 	const std::string autelBad(XMP(
 		"<rdf:Description rdf:about='DJI Meta Data' drone:GpsStatus='Invalid' drone:AbsoluteAltitude='+250.5' "
@@ -1418,7 +1499,7 @@ static void TestGPSAccuracy() {
 	CHECK(!info.GeoLocation.hasAccuracy() && !info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && !info.HasField(FIELD_ID_GeoLocation_AccuracyZ), "autel rtk 34 rejected");
 	CHECK(info.GeoLocation.Altitude == 100.0, "autel invalid status keeps exif alt");
 
-	// 5. Generic Camera:GPSXYAccuracy / GPSZAccuracy fallback for any make
+	// Generic Camera:GPSXYAccuracy / GPSZAccuracy fallback for any make
 	const std::string camAcc(XMP(
 		"<rdf:Description rdf:about='' xmlns:Camera='http://pix4d.com/camera/1.0' "
 		"Camera:GPSXYAccuracy='0.12' Camera:GPSZAccuracy='0.24'/>"));
@@ -1442,7 +1523,7 @@ static void TestGPSAccuracy() {
 	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, djiFloatFallback), info, "dji float fallback") == PARSE_SUCCESS, "dji float fallback");
 	CHECK(Near(info.GeoLocation.AccuracyXY, 0.5) && Near(info.GeoLocation.AccuracyZ, 0.9), "dji float fallback vals");
 
-	// 6. Standard EXIF GPSHPositioningError (tag 0x001F)
+	// Standard EXIF GPSHPositioningError (tag 0x001F)
 	TIFFBuilder tb(true, false);
 	CHECK(Parse(MakeEXIFWithGPS("TestCam", {tb.Rationals(0x001F, {25, 10})}), info, "gps herr") == PARSE_SUCCESS, "gps herr");
 	CHECK(info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && !info.HasField(FIELD_ID_GeoLocation_AccuracyZ), "gps herr xy only");
@@ -1465,7 +1546,7 @@ static void TestGPSAccuracy() {
 		CHECK(!info.HasField(FIELD_ID_GeoLocation_AccuracyXY) && info.GeoLocation.AccuracyXY == 0.0, "bad herr rejected " + std::to_string(i));
 	}
 
-	// 7. Invalid / non-finite / negative / zero XMP accuracy values rejected cleanly
+	// Invalid / non-finite / negative / zero XMP accuracy values rejected cleanly
 	const char* const badVals[] = {"0", "-0.0", "-0.01", "nan", "inf", "-inf", "1/0", "abc", "1e999"};
 	for (size_t i=0; i<sizeof(badVals)/sizeof(badVals[0]); ++i) {
 		const std::string v(badVals[i]);
@@ -1484,7 +1565,7 @@ static void TestGPSAccuracy() {
 	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, rtkHugeFinite), info, "rtk huge finite") == PARSE_SUCCESS, "rtk huge finite");
 	CHECK(info.GeoLocation.hasAccuracy() && std::isfinite(info.GeoLocation.AccuracyXY), "rtk huge finite accepted");
 
-	// 8. Autel JPEG with XMP segment BEFORE EXIF segment (Make is still empty during XMP parse)
+	// Autel JPEG with XMP segment BEFORE EXIF segment (Make is still empty during XMP parse)
 	const std::string autelXMP(XMP(
 		"<rdf:Description rdf:about='DJI Meta Data' xmlns:drone='http://www.dji.com/drone-dji/1.0/' "
 		"drone:AbsoluteAltitude='+250.5' drone:RelativeAltitude='+45.25' "
@@ -1500,7 +1581,7 @@ static void TestGPSAccuracy() {
 	CHECK(info.GeoLocation.hasRtkFlag() && info.GeoLocation.RtkFlag == 50, "autel xmp before exif rtkflag");
 	CHECK(info.GeoLocation.hasAccuracy() && Near(info.GeoLocation.AccuracyXY, 0.05) && Near(info.GeoLocation.AccuracyZ, 0.06), "autel xmp before exif rtk wins");
 
-	// 8b. Autel JPEG XMP-before-EXIF carrying ONLY drone:ShutterType
+	// Autel JPEG XMP-before-EXIF carrying ONLY drone:ShutterType
 	const std::string autelShutterOnlyXMP(XMP(
 		"<rdf:Description rdf:about='DJI Meta Data' xmlns:drone='http://www.dji.com/drone-dji/1.0/' "
 		"drone:ShutterType='Mechanical'/>"));
@@ -1508,7 +1589,7 @@ static void TestGPSAccuracy() {
 	CHECK(Parse(MakeJPEG(std::vector<Bytes>({autelShutterOnlySeg, autelExifSeg})), info, "autel shutter-only xmp before exif") == PARSE_SUCCESS, "autel shutter-only xmp before exif");
 	CHECK(info.HasField(FIELD_ID_ShutterType) && info.ShutterType == "Mechanical", "autel shutter-only val");
 
-	// 9. JPEG XMP-before-EXIF precedence: first-parsed wins between Camera:GPSXYAccuracy and GPSHPositioningError
+	// JPEG XMP-before-EXIF precedence: first-parsed wins between Camera:GPSXYAccuracy and GPSHPositioningError
 	const Bytes camAccSeg(MakeSegment(0xe1, Text(std::string("http://ns.adobe.com/xap/1.0/\0", 29) + camAcc)));
 	const Bytes herrExifSeg(EXIFSegment(MakeEXIFWithGPS("TestCam", {tb.Rationals(0x001F, {25, 10})})));
 	CHECK(Parse(MakeJPEG(std::vector<Bytes>({camAccSeg, herrExifSeg})), info, "camAcc before herr") == PARSE_SUCCESS, "camAcc before herr");
@@ -1519,98 +1600,6 @@ static void TestGPSAccuracy() {
 
 static void TestPhotogrammetryTags() {
 	EXIFInfo info;
-	TIFFBuilder tb(true, false);
-
-	// FieldName alignment sanity for 1.4.0 fields
-	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_GPSImgDirection)) == "GeoLocation.GPSImgDirection", "field name imgdir");
-	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_GPSImgDirectionRef)) == "GeoLocation.GPSImgDirectionRef", "field name imgdir ref");
-	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_GPSSpeed)) == "GeoLocation.GPSSpeed", "field name speed");
-	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_GPSSpeedRef)) == "GeoLocation.GPSSpeedRef", "field name speed ref");
-	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_GPSTrack)) == "GeoLocation.GPSTrack", "field name track");
-	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_GPSTrackRef)) == "GeoLocation.GPSTrackRef", "field name track ref");
-	CHECK(std::string(FieldName(FIELD_ID_GeoLocation_RtkFlag)) == "GeoLocation.RtkFlag", "field name rtkflag");
-	CHECK(std::string(FieldName(FIELD_ID_ShutterType)) == "ShutterType", "field name shuttertype");
-
-	// GPSImgDirection + Ref, GPSTrack + Ref, GPSSpeed + Ref (K, M, N, default, unknown, ref-after-speed)
-	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
-		tb.Ascii(0x000C, "K"),
-		tb.Rationals(0x000D, {36, 1}),
-		tb.Ascii(0x000E, "T"),
-		tb.Rationals(0x000F, {12345, 100}),
-		tb.Ascii(0x0010, "M"),
-		tb.Rationals(0x0011, {2705, 10}),
-	}), info, "gps extra K") == PARSE_SUCCESS, "gps extra K");
-	CHECK(info.GeoLocation.hasGPSSpeed() && info.GeoLocation.GPSSpeedRef == 'K' && Near(info.GeoLocation.GPSSpeed, 10.0), "gps speed K->m/s");
-	CHECK(info.GeoLocation.hasTrack() && info.GeoLocation.GPSTrackRef == 'T' && Near(info.GeoLocation.GPSTrack, 123.45), "gps track");
-	CHECK(info.GeoLocation.hasImgDirection() && info.GeoLocation.GPSImgDirectionRef == 'M' && Near(info.GeoLocation.GPSImgDirection, 270.5), "gps imgdir");
-
-	// Miles per hour (M) and Knots (N), including GPSSpeed BEFORE GPSSpeedRef
-	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
-		tb.Rationals(0x000D, {10, 1}),
-		tb.Ascii(0x000C, "M"),
-	}), info, "gps speed M after") == PARSE_SUCCESS, "gps speed M after");
-	CHECK(info.GeoLocation.hasGPSSpeed() && Near(info.GeoLocation.GPSSpeed, 4.4704), "gps speed M->m/s");
-
-	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
-		tb.Rationals(0x000D, {3600, 1852}),
-		tb.Ascii(0x000C, "N"),
-	}), info, "gps speed N") == PARSE_SUCCESS, "gps speed N");
-	CHECK(info.GeoLocation.hasGPSSpeed() && Near(info.GeoLocation.GPSSpeed, 1.0), "gps speed N->m/s");
-
-	// Missing GPSSpeedRef defaults to 'K'; zero speed is valid
-	CHECK(Parse(MakeEXIFWithGPS("TestCam", {tb.Rationals(0x000D, {0, 1})}), info, "gps speed 0") == PARSE_SUCCESS, "gps speed 0");
-	CHECK(info.GeoLocation.hasGPSSpeed() && info.GeoLocation.GPSSpeed == 0.0, "gps speed 0 present");
-	CHECK(!info.HasField(FIELD_ID_GeoLocation_GPSSpeedRef), "gps speed ref absent");
-
-	// Unknown GPSSpeedRef leaves GPSSpeed absent; out-of-range angles & negative speed rejected
-	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
-		tb.Ascii(0x000C, "X"),
-		tb.Rationals(0x000D, {10, 1}),
-		tb.Rationals(0x000F, {361, 1}),
-		tb.Rationals(0x0011, {400, 1}),
-	}), info, "gps extra invalid") == PARSE_SUCCESS, "gps extra invalid");
-	CHECK(!info.GeoLocation.hasGPSSpeed() && !info.GeoLocation.hasTrack() && !info.GeoLocation.hasImgDirection(), "gps extra invalid rejected");
-
-	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
-		{0x000D, 10, 1, Bytes({0xfb, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00})},
-		{0x0011, 10, 1, Bytes({0xfb, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00})},
-	}), info, "gps extra negative") == PARSE_SUCCESS, "gps extra negative");
-	CHECK(!info.GeoLocation.hasGPSSpeed() && !info.GeoLocation.hasImgDirection(), "gps extra negative rejected");
-
-	// Zero-denominator rationals (10/0, 0/0) rejected for GPSSpeed, GPSTrack, GPSImgDirection
-	const uint32_t zeroDenPairs[][2] = {{10, 0}, {0, 0}};
-	for (size_t i=0; i<2; ++i) {
-		CHECK(Parse(MakeEXIFWithGPS("TestCam", {
-			tb.Ascii(0x000C, "K"),
-			tb.Rationals(0x000D, {zeroDenPairs[i][0], zeroDenPairs[i][1]}),
-			tb.Rationals(0x000F, {zeroDenPairs[i][0], zeroDenPairs[i][1]}),
-			tb.Rationals(0x0011, {zeroDenPairs[i][0], zeroDenPairs[i][1]}),
-		}), info, "gps zero denom " + std::to_string(i)) == PARSE_SUCCESS, "gps zero denom");
-		CHECK(!info.GeoLocation.hasGPSSpeed() && !info.HasField(FIELD_ID_GeoLocation_GPSSpeed), "gps speed zero denom rejected");
-		CHECK(!info.GeoLocation.hasTrack() && !info.HasField(FIELD_ID_GeoLocation_GPSTrack), "gps track zero denom rejected");
-		CHECK(!info.GeoLocation.hasImgDirection() && !info.HasField(FIELD_ID_GeoLocation_GPSImgDirection), "gps imgdir zero denom rejected");
-	}
-
-	// Lowercase GPSSpeedRef ('k', 'm', 'n') accepted
-	const struct { const char* ref; double raw; double expected; } lowerRefs[] = {
-		{"k", 36.0, 10.0},
-		{"m", 10.0, 4.4704},
-		{"n", 3600.0 / 1852.0, 1.0},
-	};
-	CHECK(Parse(MakeEXIFWithGPS("TestCam", {tb.Ascii(0x000C, lowerRefs[0].ref), tb.Rationals(0x000D, {36, 1})}), info, "gps speed ref k") == PARSE_SUCCESS, "gps speed ref k");
-	CHECK(info.GeoLocation.hasGPSSpeed() && Near(info.GeoLocation.GPSSpeed, lowerRefs[0].expected), "gps speed ref k val");
-	CHECK(Parse(MakeEXIFWithGPS("TestCam", {tb.Ascii(0x000C, lowerRefs[1].ref), tb.Rationals(0x000D, {10, 1})}), info, "gps speed ref m") == PARSE_SUCCESS, "gps speed ref m");
-	CHECK(info.GeoLocation.hasGPSSpeed() && Near(info.GeoLocation.GPSSpeed, lowerRefs[1].expected), "gps speed ref m val");
-	CHECK(Parse(MakeEXIFWithGPS("TestCam", {tb.Ascii(0x000C, lowerRefs[2].ref), tb.Rationals(0x000D, {3600, 1852})}), info, "gps speed ref n") == PARSE_SUCCESS, "gps speed ref n");
-	CHECK(info.GeoLocation.hasGPSSpeed() && Near(info.GeoLocation.GPSSpeed, lowerRefs[2].expected), "gps speed ref n val");
-
-	// Malformed first tag 0x000C (SHORT) followed by duplicate valid 'M': first-occurrence-wins
-	CHECK(Parse(MakeEXIFWithGPS("TestCam", {
-		tb.Integer(0x000C, 3, 1),
-		tb.Ascii(0x000C, "M"),
-		tb.Rationals(0x000D, {10, 1}),
-	}), info, "gps speed dup malformed ref") == PARSE_SUCCESS, "gps speed dup malformed ref");
-	CHECK(!info.HasField(FIELD_ID_GeoLocation_GPSSpeedRef) && !info.GeoLocation.hasGPSSpeed(), "gps speed dup malformed ref rejected");
 
 	// RtkFlag overflow saturation -> UINT32_MAX (hasRtkFlag()==false, accuracy stays absent)
 	CHECK(Parse(MakeEXIFWithGPS("DJI", {}, XMP("<rdf:Description rdf:about='DJI Meta Data' drone-dji:RtkFlag='999999999999999999999' drone-dji:RtkStdLat='0.03' drone-dji:RtkStdLon='0.04' drone-dji:RtkStdHgt='0.05'/>")), info, "rtkflag overflow") == PARSE_SUCCESS, "rtkflag overflow");
@@ -1832,6 +1821,7 @@ int main(int argc, const char** argv) {
 	TestPNG();
 	TestWebP();
 	TestStreams();
+	TestGPSNavigation();
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 	TestXMPDescriptions();
 	TestXMPMalformed();

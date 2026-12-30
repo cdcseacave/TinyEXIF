@@ -3,8 +3,8 @@
 // This exercises the exact entry point that the third memory-safety report
 // against this parser went through: attacker-controlled bytes handed straight
 // to parseFrom(), with no assumptions about well-formedness. Their signature
-// selects the format: JPEG, TIFF, BigTIFF or JPEG XL. The same bytes then go
-// through the entries for a lone EXIF block.
+// selects the format: JPEG, TIFF, BigTIFF, JPEG XL, PNG or WebP. The same bytes
+// then go through the entries for a lone EXIF block.
 // See fuzz/README.md for how to build, seed, and run it.
 //
 // This file is only compiled when BUILD_FUZZER is turned on (see

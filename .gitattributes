@@ -4,3 +4,5 @@
 *.jpg binary
 *.tif binary
 *.jxl binary
+*.png binary
+*.webp binary

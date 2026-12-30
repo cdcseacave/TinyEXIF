@@ -2,8 +2,8 @@
 
 ## Introduction
 
-TinyEXIF is a tiny, lightweight C++11 library for parsing the metadata inside JPEG, TIFF,
-JPEG XL, PNG and WebP files: EXIF, XMP, and the Multi-Picture Format index. EXIF parsing needs no third party
+TinyEXIF is a tiny, lightweight C++11 library for parsing the metadata inside JPEG, TIFF, JPEG XL,
+PNG and WebP files: EXIF, XMP, and the Multi-Picture Format index. EXIF parsing needs no third party
 dependency; XMP parsing needs the [TinyXML2](https://github.com/leethomason/tinyxml2) library. To
 use it, copy the two source files into your project, or build it with CMake, and pass the image file
 to the `EXIFInfo` class. Besides the common camera metadata (make and model, resolution, timestamps,
@@ -19,10 +19,11 @@ to extend with any missing EXIF or XMP field.
 - **Compressed metadata**: the Brotli boxes of JPEG XL, through a decoder of your choice.
 - **EXIF**: image, camera, exposure, lens and GPS tags from IFD0, the Exif IFD and the GPS IFD, in
   either byte order, on little- and big-endian CPUs alike.
-- **XMP** (optional): the `tiff:` image fields; DJI drone metadata (altitude, gimbal angles, flight
-  speed, camera calibration, lens distortion); senseFly, Sentera and Parrot camera angles; Google
-  spherical panoramas (`GPano:`) and motion photos (`GCamera:`). XMP stored inside the EXIF block is
-  read too.
+- **XMP** (optional): the `tiff:` image fields; DJI and Autel drone metadata (altitude, gimbal
+  angles, flight speed, RTK state and accuracy, shutter type, lens distortion, and the camera
+  calibration of DJI); senseFly, Sentera and Parrot camera angles; Pix4D accuracy and lens distortion
+  (`Camera:`); Google spherical panoramas (`GPano:`) and motion photos (`GCamera:`). XMP stored inside
+  the EXIF block is read too.
 - **DJI MakerNote**: flight speed and camera angles, in whichever byte order the file stores them.
 - **Multi-Picture Format (MPF)**: locates the images stored after the main one, such as the preview
   of a panorama, the second view of a stereo image, or an HDR gain map.
@@ -86,8 +87,8 @@ The first bytes of the file tell its format, whatever its name:
 | TIFF, BigTIFF | the first IFD, its Exif and GPS IFDs, its XMP | the other pages, the generic SubIFDs |
 | JPEG XL container | the EXIF and XMP boxes, compressed ones [with your decoder](#jpeg-xl) | the other boxes |
 | JPEG XL bare codestream | nothing, as it can hold no metadata | |
-| PNG | the `eXIf` chunk and uncompressed `iTXt` (`XML:com.adobe.xmp`) chunks, CRC-32 verified | compressed `iTXt`/`zTXt`, `tEXt` |
-| WebP | the `EXIF` (raw TIFF or `"Exif\0\0"`-prefixed) and `XMP ` RIFF chunks | other chunks |
+| PNG | the `eXIf` chunk, and the `iTXt` one that holds the XMP | a compressed XMP, the other text chunks |
+| WebP | the `EXIF` and `XMP ` chunks | the other chunks |
 | HEIF, AVIF | nothing from the file; the [blocks a decoder extracts](#metadata-blocks) are | the container |
 
 `EXIFInfo` parses from its constructor, or from `parseFrom()` on an existing object, which also
@@ -180,6 +181,13 @@ Without it, compressed metadata is never dropped silently: `parseFrom()` returns
 `FIELD_ID_CompressedEXIF` and `FIELD_ID_CompressedXMP`, which stand for metadata that was not parsed
 rather than for a field.
 
+### PNG and WebP
+
+The EXIF and XMP chunks are read, before or after the image; of several, the first that can be
+parsed. In a PNG a metadata chunk whose CRC is wrong is taken as corrupt, and an XMP stored compressed
+is ignored: `parseFrom()` returns `PARSE_ABSENT_DATA` if there is nothing else. The EXIF that some
+tools store as hexadecimal text (`Raw profile type exif`) is not read.
+
 ### HEIF and AVIF
 
 These containers are not read: `parseFrom()` returns `PARSE_INVALID_JPEG`. Extract the EXIF and XMP
@@ -191,13 +199,18 @@ items with your decoder, e.g. libheif, and give them to `parseFromEXIFBox()` and
 All the `rdf:Description` elements of an XMP packet are read. A property found in several is taken
 from the first where its value is valid.
 
-In a TIFF and a JPEG XL the EXIF is parsed first and the XMP after it, wherever they are in the file;
-in a JPEG, in the order of the segments. Where both carry a value for the same field, the one parsed
-last wins, with two exceptions that only fill in a missing value: the XMP `tiff:` fields, and the DJI
-flight speed from XMP, which the binary MakerNote overrides.
+In a JPEG the EXIF and the XMP are parsed in the order of the segments; in the other formats the EXIF
+is first, wherever they are in the file. Where both carry a value for the same field, the one parsed
+last wins, with these exceptions:
+
+- the XMP `tiff:` fields only fill in a missing value;
+- the drone flight speed from XMP does too, and the binary MakerNote of DJI overrides it;
+- `AccuracyXY` is that of an RTK fixed solution if there is one, or else the first parsed of the EXIF
+  `GPSHPositioningError` and the XMP `Camera:GPSXYAccuracy`.
 
 Only one XMP packet is read. If the EXIF block of a JPEG holds one (tag 700, of type BYTE or
-UNDEFINED), the XMP segment after it is not read; in a JPEG XL, neither are the XMP boxes.
+UNDEFINED), the XMP segment after it is not read; in a JPEG XL, a PNG or a WebP, neither are the XMP
+boxes or chunks.
 
 ### Orientation
 
@@ -208,6 +221,7 @@ depends on the format and on the decoder:
 | --- | --- |
 | JPEG | yes: most decoders leave it to you |
 | TIFF | check your decoder: many apply the tag themselves |
+| PNG, WebP | yes: most decoders leave it to you |
 | JPEG XL | no: the decoder applies the orientation of the codestream, and the tag must be ignored |
 | HEIF, AVIF | no: the decoder applies the rotation of the container, and the tag must be ignored |
 
@@ -266,7 +280,7 @@ the EXIF before the XMP, as the drone tags to read depend on the camera maker. T
 code tells what was found; `Fields` is only complete after `parseFrom()`.
 
 ```cpp
-	// the content of the eXIf chunk of a PNG, as libpng returns it
+	// the EXIF block a decoder returns without "Exif\0\0", as libpng does
 	info.clear();
 	if (info.parseFromTIFFBlock(block, blockLength) == TinyEXIF::PARSE_SUCCESS)
 		std::cout << "focal length " << info.FocalLength << " mm\n";
@@ -322,7 +336,7 @@ properties that fill the same field.
 | `DateTime` | DateTime (0x0132), when the file was last changed | |
 | `DateTimeOriginal`, `DateTimeDigitized`, `SubSecTimeOriginal` | 0x9003, 0x9004, 0x9291 | |
 | `Copyright` | Copyright (0x8298) | |
-| `ShutterType` | | `drone-dji:ShutterType`, Autel `drone:ShutterType` (`"Mechanical"`, `"Electronic"`) |
+| `ShutterType` | | `drone-dji:ShutterType`, e.g. `"Mechanical"` or `"Electronic"` |
 
 ### Exposure
 
@@ -364,13 +378,30 @@ properties that fill the same field.
 | `GPSMapDatum` | GPS tag 18 | |
 | `GPSDateStamp` | GPS tag 29, as `"YYYY:MM:DD"` | |
 | `GPSDifferential` | GPS tag 30 | |
-| `GPSImgDirection`, `GPSImgDirectionRef` | GPS tags 17 and 16 (degrees `[0, 360]`, `'T'`/`'M'`) | |
-| `GPSSpeed`, `GPSSpeedRef` | GPS tags 13 and 12 (converted to m/s from `'K'` default, `'M'`, `'N'`) | |
-| `GPSTrack`, `GPSTrackRef` | GPS tags 15 and 14 (degrees `[0, 360]`, `'T'`/`'M'`) | |
-| `RtkFlag` | | `drone-dji:RtkFlag`, Autel `drone:RtkFlag` (`50` = RTK fixed) |
-| `RollDegree`, `PitchDegree`, `YawDegree` | DJI MakerNote camera angles | `drone-dji:GimbalRollDegree`, `GimbalPitchDegree`, `GimbalYawDegree`; Autel `drone:Gimbal*`; senseFly, Sentera and Parrot `Camera:Roll`, `Pitch`, `Yaw`, or Parrot `drone-parrot:CameraRollDegree`, `CameraPitchDegree`, `CameraYawDegree` |
-| `SpeedX`, `SpeedY`, `SpeedZ` | DJI MakerNote flight speed, in m/s | `drone-dji:FlightXSpeed`, `FlightYSpeed`, `FlightZSpeed`; Autel `drone:Flight*Speed` |
-| `AccuracyXY`, `AccuracyZ` | GPS tag 31 (`GPSHPositioningError`, XY only) | `drone-dji:RtkStdLon`/`Lat`/`Hgt` and Autel `drone:RtkStd*` (gated by `RtkFlag == 50`); generic `Camera:GPSXYAccuracy`, `Camera:GPSZAccuracy` fallback |
+| `GPSImgDirection`, `GPSImgDirectionRef` | GPS tags 17 and 16: where the camera points, in degrees from 0 to 360, relative to true (`'T'`) or magnetic (`'M'`) north | |
+| `GPSTrack`, `GPSTrackRef` | GPS tags 15 and 14: where the receiver moves, the same way | |
+| `GPSSpeed`, `GPSSpeedRef` | GPS tags 13 and 12, converted to m/s; the reference is the unit in the file: `'K'` for km/h, also if missing, `'M'` for mph, `'N'` for knots | |
+| `RollDegree`, `PitchDegree`, `YawDegree` | DJI MakerNote camera angles | `drone-dji:GimbalRollDegree`, `GimbalPitchDegree`, `GimbalYawDegree`; senseFly, Sentera and Parrot `Camera:Roll`, `Pitch`, `Yaw`, or Parrot `drone-parrot:CameraRollDegree`, `CameraPitchDegree`, `CameraYawDegree` |
+| `SpeedX`, `SpeedY`, `SpeedZ` | DJI MakerNote flight speed, in m/s | `drone-dji:FlightXSpeed`, `FlightYSpeed`, `FlightZSpeed` |
+| `RtkFlag` | | `drone-dji:RtkFlag`: 0 no position, 16 single point, 34 float solution, 50 fixed solution |
+| `AccuracyXY` | GPSHPositioningError (GPS tag 31), in meters | `drone-dji:RtkStdLat` and `RtkStdLon`, combined, if `RtkFlag` is 50; `Camera:GPSXYAccuracy` |
+| `AccuracyZ` | | `drone-dji:RtkStdHgt`, if `RtkFlag` is 50; `Camera:GPSZAccuracy` |
+
+Autel drones write the `drone-dji:` properties under the prefix `drone:`, here and in the other
+tables; they are read the same, except for the camera calibration. This is done when `Make` is
+`Autel Robotics` or `Autel`, or still unknown because the XMP comes first.
+
+An accuracy is always positive, and 0 when unknown. `hasAccuracy()` wants both; when the horizontal
+one is enough, as EXIF has no other, test `HasField(FIELD_ID_GeoLocation_AccuracyXY)`:
+
+```cpp
+	const TinyEXIF::EXIFInfo::Geolocation_t& geo = info.GeoLocation;
+	if (geo.hasLatLon() && info.HasField(TinyEXIF::FIELD_ID_GeoLocation_AccuracyXY))
+		std::cout << geo.Latitude << " " << geo.Longitude << " within " << geo.AccuracyXY << " m"
+			<< (geo.RtkFlag == 50 ? " (RTK fixed)" : "") << "\n";
+	if (geo.hasImgDirection())
+		std::cout << "heading " << geo.GPSImgDirection << " degrees\n";
+```
 
 A GPS receiver without a fix still writes the position tags, usually all zeros. When `GPSStatus`
 (GPS tag 9) is `V`, the measurement is void, so latitude, longitude and altitude are left absent
@@ -380,13 +411,14 @@ to the DJI convention, where -90 looks straight down.
 
 ### Camera calibration and lens distortion (`Calibration`, `Distortion`)
 
-These come from DJI XMP, which is read when `Make` is `DJI` or the XMP is about `"DJI Meta Data"`.
+These come from DJI XMP, which is read when `Make` is `DJI` or the XMP is about `"DJI Meta Data"`; the
+distortion, also from Autel and Pix4D.
 
 | Field | XMP |
 | --- | --- |
 | `Calibration.FocalLength`, `OpticalCenterX`, `OpticalCenterY` | `drone-dji:CalibratedFocalLength`, `CalibratedOpticalCenterX`, `CalibratedOpticalCenterY`, in pixels |
 | `Distortion.DewarpFlag` | `drone-dji:DewarpFlag`: 0 for a raw, distorted image; 1 once undistorted |
-| `Distortion.K1`, `K2`, `P1`, `P2`, `K3` | `drone-dji:DewarpData` / Autel `drone:DewarpData` (`"date;Fx,Fy,Cx,Cy,K1,K2,P1,P2,K3"`), or Pix4D `Camera:PerspectiveDistortion` (`"r1,r2,r3,t1,t2"` → `K1,K2,K3,P1,P2`) fallback |
+| `Distortion.K1`, `K2`, `P1`, `P2`, `K3` | `drone-dji:DewarpData`, `"date;Fx,Fy,Cx,Cy,K1,K2,P1,P2,K3"`; without it, Pix4D `Camera:PerspectiveDistortion`, `"K1,K2,K3,P1,P2"` |
 
 ### Spherical panoramas (`GPano`)
 
@@ -444,7 +476,8 @@ floating point field holds a finite number or is absent.
 Some fields also have a sentinel value to tell: several start
 out as `DBL_MAX` or `UINT32_MAX` rather than 0, and these accessors test for them, or for 0:
 `GeoLocation.hasLatLon()`, `hasAltitude()`, `hasRelativeAltitude()`, `hasOrientation()`,
-`hasSpeed()`, `hasAccuracy()`; `Calibration.hasCalibration()`; `Distortion.hasDewarpFlag()`,
+`hasSpeed()`, `hasAccuracy()`, `hasImgDirection()`, `hasTrack()`, `hasGPSSpeed()`, `hasRtkFlag()`;
+`Calibration.hasCalibration()`; `Distortion.hasDewarpFlag()`,
 `hasDistortion()`; and `GPano.hasPoseHeadingDegrees()` and the other `GPano.hasXxx()`.
 
 Run the demo with `TinyEXIFdemo <image_file> --fields` to print the list for a file.
@@ -504,11 +537,11 @@ TinyEXIF is written to parse files that it did not create:
   | --- | --- |
   | TIFF: tags in an IFD | 4096 |
   | TIFF: size of a tag, and of the MakerNote | 64 KiB, 1 MiB |
-  | EXIF of a TIFF or a JPEG XL, decompressed | 16 MiB |
-  | JPEG XL: boxes looked at; EXIF boxes and XMP boxes tried | 65536; 8 of each |
-  | XMP packet, or all the XMP boxes tried of a JPEG XL together | 1 MiB |
+  | EXIF of a TIFF, JPEG XL (decompressed), PNG or WebP | 16 MiB |
+  | JPEG XL, PNG, WebP: boxes or chunks looked at; those with EXIF and with XMP tried | 65536; 8 of each |
+  | XMP packet, or all those tried of a JPEG XL, PNG or WebP together | 1 MiB |
   | XMP packet: XML nodes, and attributes of an element | 65536, 512 |
-  | XMP inside the EXIF block of a JPEG or a JPEG XL, or a block you pass | 64 KiB |
+  | XMP inside the EXIF block of any format but TIFF, or a block you pass | 64 KiB |
 
   The last limits are there because TinyXML2 takes a time quadratic in the attributes of an element,
   and memory many times the size of the packet; within them the worst packet known takes a fraction
@@ -563,13 +596,14 @@ target does for you.
 
 ```cpp
 	#if TINYEXIF_VERSION >= 10400
-	// parseFrom() reads PNG and WebP too; HasField() needs 10100, MPImages 10200, TIFF/JXL 10300
+	// parseFrom() reads PNG and WebP files; HasField() needs 10100, MPImages 10200, and
+	// TIFF and JPEG XL files 10300
 	#endif
 ```
 
 **Binary compatibility.** The shared library has ABI version 3 (`libTinyEXIF.so.3` on Linux,
-`libTinyEXIF.3.dylib` on macOS, `TinyEXIF-3.dll` with MSVC on Windows). Programs built with an
-earlier header must be rebuilt, as `EXIFInfo` and `Geolocation_t` have a different layout.
+`libTinyEXIF.3.dylib` on macOS, `TinyEXIF-3.dll` with MSVC on Windows). Programs built with the
+header of an earlier version must be rebuilt, as `EXIFInfo` has a different layout.
 
 ## Testing
 

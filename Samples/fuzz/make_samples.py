@@ -3,7 +3,8 @@
 
 These are not real photos: each one is a minimal JPEG whose APP1 EXIF and/or
 XMP segments, and APP2 MPF index, are built to pin one specific parser
-behavior, or a minimal TIFF, BigTIFF or JPEG XL file around the same metadata. The poc-* samples hit an out-of-bounds read, undefined-behavior
+behavior, or a minimal TIFF, BigTIFF, JPEG XL, PNG or WebP file around the
+same metadata. The poc-* samples hit an out-of-bounds read, undefined-behavior
 conversion, non-finite value or offset overflow that the parser used to
 perform or store, or that a new parser must not; the others cover corners of
 the format that real files reach (a GPS without a fix, mixed byte orders,
@@ -26,6 +27,7 @@ of its own, Intel ("II") unless a sample says otherwise, as cameras write it.
 """
 import os
 import struct
+import zlib
 
 # JPEG/TIFF layout constants (see the block comment above parseFromEXIFSegment)
 EXIF_ID = b'Exif\x00\x00'      # APP1 EXIF identifier
@@ -396,7 +398,11 @@ GPS_LATITUDE_REF, GPS_LATITUDE = 1, 2
 GPS_LONGITUDE_REF, GPS_LONGITUDE = 3, 4
 GPS_ALTITUDE_REF, GPS_ALTITUDE = 5, 6
 GPS_STATUS = 9
+GPS_SPEED_REF, GPS_SPEED = 12, 13
+GPS_TRACK_REF, GPS_TRACK = 14, 15
+GPS_IMG_DIRECTION_REF, GPS_IMG_DIRECTION = 16, 17
 GPS_MAP_DATUM = 18
+GPS_POSITIONING_ERROR = 31
 GPS_IFD_POINTER = 0x8825
 EXIF_IFD_POINTER = 0x8769
 
@@ -497,6 +503,40 @@ def dji_speed_partial(reverse=False):
 
 def dji_speed_partial_xmp_first():
 	return dji_speed_partial(reverse=True)
+
+
+def gps_navigation():
+	"""Direction, speed and accuracy of a GPS receiver: 36 km/h are 10 m/s.
+
+	The unit of the speed is the default one, as its tag is missing. The accuracy is
+	horizontal only, so its Z stays 0.
+	"""
+	return exif_with_subifd(GPS_IFD_POINTER, [
+		(GPS_SPEED, FMT_RATIONAL, 1, rational(36)),
+		(GPS_TRACK_REF, FMT_ASCII, 2, b'T\x00'),
+		(GPS_TRACK, FMT_RATIONAL, 1, rational(12345, 100)),
+		(GPS_IMG_DIRECTION_REF, FMT_ASCII, 2, b'M\x00'),
+		(GPS_IMG_DIRECTION, FMT_RATIONAL, 1, rational(2705, 10)),
+		(GPS_POSITIONING_ERROR, FMT_RATIONAL, 1, rational(25, 10)),
+	])
+
+
+def autel_rtk_xmp_first():
+	"""Autel XMP, whose prefix is "drone", in front of the EXIF that names the maker.
+
+	It is about "DJI Meta Data" too, but must not be searched for the prefix of DJI. The
+	accuracy of the RTK fixed solution, 0.05 m, must win over the 2.5 m of the EXIF.
+	"""
+	return (
+		xmp(' rdf:about="DJI Meta Data"'
+			' xmlns:drone="http://www.dji.com/drone-dji/1.0/"'
+			' drone:RelativeAltitude="+45.25"'
+			' drone:GimbalRollDegree="+0.00" drone:GimbalPitchDegree="-90.00" drone:GimbalYawDegree="+12.50"'
+			' drone:ShutterType="Mechanical"'
+			' drone:RtkFlag="50" drone:RtkStdLat="0.03" drone:RtkStdLon="0.04" drone:RtkStdHgt="0.06"'
+			' drone:DewarpData="2025-01-01;3000,3000,0,0,-0.1,0.02,0.001,-0.002,0.003"'),
+		exif_with_subifd(GPS_IFD_POINTER, [(GPS_POSITIONING_ERROR, FMT_RATIONAL, 1, rational(25, 10))]),
+	)
 
 
 # JPEG segments and the Multi-Picture Format (MPF, CIPA DC-007) index
@@ -833,6 +873,74 @@ def jxl_box_wrap():
 	return data + struct.pack('>I4sQ', 1, b'jxlp', (1 << 64) - len(data)) + box(b'xml ', CAMERA_XMP)
 
 
+def png_chunk(chunk_type, content, size=None):
+	"""One PNG chunk; `size` overrides the size field."""
+	crc = zlib.crc32(chunk_type + content)
+	return struct.pack('>I', len(content) if size is None else size) + chunk_type + content + struct.pack('>I', crc)
+
+
+def png_file(*chunks):
+	"""A PNG file of 1x1 pixels, whose image data is not valid, as it must never be read."""
+	return (b'\x89PNG\r\n\x1a\n' + png_chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0)) +
+		b''.join(chunks) + png_chunk(b'IEND', b''))
+
+
+def png_xmp(packet=CAMERA_XMP, compressed=0):
+	"""The iTXt chunk of the XMP: keyword, compression flag and method, language, translated keyword."""
+	return png_chunk(b'iTXt', b'XML:com.adobe.xmp\x00' + bytes([compressed, 0]) + b'\x00\x00' + packet)
+
+
+PNG_IMAGE = png_chunk(b'IDAT', b'\xa5' * 32)
+
+
+def png_plain():
+	"""XMP before the image and EXIF after it, the way libpng can write them.
+
+	A compressed XMP, and an EXIF of another camera whose CRC is wrong, must be passed over.
+	"""
+	damaged = png_chunk(b'eXIf', tiff_file('>', xmp_packet=None, make=b'Damaged'))
+	return png_file(png_xmp(b'\xa5' * 32, 1), png_xmp(), PNG_IMAGE,
+		damaged[:-1] + bytes([damaged[-1] ^ 1]), png_chunk(b'eXIf', tiff_file('>', xmp_packet=None)))
+
+
+def png_chunk_size():
+	"""A chunk of 0xffffffff bytes, whose end wraps in 32 bits; what precedes it is used."""
+	return png_file(png_chunk(b'eXIf', tiff_file('<', xmp_packet=None)), png_chunk(b'tEXt', b'', 0xffffffff), png_xmp())
+
+
+def webp_chunk(chunk_type, content, size=None):
+	"""One RIFF chunk, padded to an even size; `size` overrides the size field."""
+	return chunk_type + struct.pack('<I', len(content) if size is None else size) + content + bytes(len(content) & 1)
+
+
+def webp_file(*chunks, size=None):
+	"""A WebP file; the image itself is not valid, as it must never be read."""
+	return webp_chunk(b'RIFF', b'WEBP' + b''.join(chunks), size)
+
+
+WEBP_IMAGE = webp_chunk(b'VP8 ', b'\xa5' * 33)
+
+
+def webp_plain():
+	"""EXIF and XMP after an image of an odd size, which is followed by a byte of padding."""
+	return webp_file(webp_chunk(b'VP8X', b'\x0c' + bytes(9)), WEBP_IMAGE,
+		webp_chunk(b'EXIF', tiff_file('<', xmp_packet=None)), webp_chunk(b'XMP ', CAMERA_XMP))
+
+
+def webp_exif_prefix():
+	"""An EXIF chunk that starts with the identifier of a JPEG segment, as some writers do."""
+	return webp_file(WEBP_IMAGE, webp_chunk(b'EXIF', EXIF_ID + tiff_file('>', xmp_packet=None)))
+
+
+def webp_chunk_size():
+	"""Sizes of 0xffffffff, whose end wraps in 32 bits, for the file and for one of its chunks.
+
+	The first is limited to the size of the file, and the second ends the search.
+	"""
+	return webp_file(webp_chunk(b'EXIF', tiff_file('<', xmp_packet=None)), webp_chunk(b'JUNK', b'', 0xffffffff),
+		webp_chunk(b'XMP ', CAMERA_XMP), size=0xffffffff)
+
+
 SAMPLES = (
 	('poc-rational-oob.jpg', rational_oob),
 	('poc-makernote-oob.jpg', makernote_oob),
@@ -856,6 +964,8 @@ SAMPLES = (
 	('dji-makernote-little-endian.jpg', dji_makernote_little_endian),
 	('dji-speed-partial.jpg', dji_speed_partial),
 	('dji-speed-partial-xmp-first.jpg', dji_speed_partial_xmp_first),
+	('gps-navigation.jpg', gps_navigation),
+	('autel-rtk-xmp-first.jpg', autel_rtk_xmp_first),
 )
 
 # samples that need more than APP1 segments, or are not JPEG; their builders return the whole file
@@ -879,6 +989,11 @@ FILES = (
 	('jxl-compressed.jxl', jxl_compressed),
 	('jxl-codestream.jxl', jxl_codestream),
 	('poc-jxl-box-wrap.jxl', jxl_box_wrap),
+	('png-plain.png', png_plain),
+	('poc-png-chunk-size.png', png_chunk_size),
+	('webp-plain.webp', webp_plain),
+	('webp-exif-prefix.webp', webp_exif_prefix),
+	('poc-webp-chunk-size.webp', webp_chunk_size),
 )
 
 

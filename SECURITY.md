@@ -49,7 +49,7 @@ advisory once a fix is confirmed.
 
 In scope: memory-safety bugs (out-of-bounds read/write, use-after-free, unbounded
 attacker-controlled allocation), integer overflow affecting parsing correctness or safety, and
-similar issues reachable by handing this library a crafted JPEG/TIFF/JPEG XL/EXIF/XMP file. Denial-of-service
+similar issues reachable by handing this library a crafted JPEG/TIFF/JPEG XL/PNG/WebP/EXIF/XMP file. Denial-of-service
 via pathological but *bounded* CPU/memory use is welcome to report but may be treated as
 lower-severity than an out-of-bounds access.
 

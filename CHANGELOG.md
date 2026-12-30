@@ -11,65 +11,48 @@ this project uses [Semantic Versioning](https://semver.org/).
      <version>" form as a transitional fallback, so a tag pushed before the
      rename still works -- but renaming first keeps this file accurate.) -->
 
-## [Unreleased] - 1.4.0
+## [1.4.0] - 2027-01-01
 
 ### Added
-- **PNG container support**: `parseFrom()` reads `eXIf` (raw TIFF block) and uncompressed
-  `iTXt` (`XML:com.adobe.xmp`) chunks with IEEE 802.3 CRC-32 verification, overflow-safe length
-  checks, chunk-count/size caps, and skips image data (`IDAT`) without reading it.
-- **WebP container support**: `parseFrom()` reads `EXIF` (raw TIFF or `"Exif\0\0"`-prefixed) and
-  `XMP ` RIFF chunks with odd-length padding handling, overflow-safe length checks, chunk-count/size
-  caps, and skips image data without reading it.
-- **DJI RTK accuracy** (`drone-dji:RtkStdLon`, `drone-dji:RtkStdLat`, `drone-dji:RtkStdHgt`):
-  sets `GeoLocation.AccuracyXY = hypot(RtkStdLat, RtkStdLon)` and `GeoLocation.AccuracyZ = RtkStdHgt`,
-  strictly gated by `drone-dji:RtkFlag == 50` (RTK fixed). Non-fixed flags (such as `16` or `34`)
-  do not populate accuracy.
-- **Autel `drone:` XMP namespace** (`Make` `"Autel Robotics"` or `"Autel"`, or `drone:` attributes
-  when `Make` is empty during XMP-before-EXIF JPEG parsing): parses `drone:AbsoluteAltitude`
-  (gated by `drone:GpsStatus != "Invalid"`), `drone:RelativeAltitude`, `drone:GimbalRoll/Pitch/YawDegree`,
-  `drone:FlightX/Y/ZSpeed`, `drone:DewarpFlag`, `drone:DewarpData`, `drone:ShutterType`, `drone:RtkFlag`,
-  and `drone:RtkStdLon/Lat/Hgt` gated by `drone:RtkFlag == 50`.
-- **Generic `Camera:GPSXYAccuracy` / `Camera:GPSZAccuracy`** fallback for any camera make when
-  `AccuracyXY` / `AccuracyZ` are not yet set.
-- **EXIF `GPSHPositioningError` (tag `0x001F`)**: populates `GeoLocation.AccuracyXY` if not yet set.
-  `GeoLocation.hasAccuracy()` continues to require both `AccuracyXY` and `AccuracyZ`; callers accepting
-  XY-only accuracy should inspect `HasField(FIELD_ID_GeoLocation_AccuracyXY)` or `AccuracyXY > 0`.
-  All accuracy fields reject non-finite, zero, and negative values cleanly.
-- **Standard EXIF GPS navigation tags**: `GeoLocation.GPSImgDirection` / `GPSImgDirectionRef`
-  (`0x0011`/`0x0010`), `GeoLocation.GPSTrack` / `GPSTrackRef` (`0x000F`/`0x000E`), and
-  `GeoLocation.GPSSpeed` (converted to m/s) / `GPSSpeedRef` (`0x000D`/`0x000C`, defaulting to `'K'`),
-  with `hasImgDirection()`, `hasTrack()`, and `hasGPSSpeed()`. Zero-denominator rationals are rejected.
-- **RTK flag and shutter type**: `GeoLocation.RtkFlag` (`drone-dji:RtkFlag` / `drone:RtkFlag`, with
-  `hasRtkFlag()`) is now exposed whenever present (accuracy remains strictly gated by `RtkFlag == 50`);
-  `ShutterType` (`drone-dji:ShutterType` / `drone:ShutterType`) exposes `"Mechanical"` / `"Electronic"`.
-- **Pix4D `Camera:PerspectiveDistortion`** (`r1,r2,r3,t1,t2` mapped to `Distortion.K1,K2,K3,P1,P2`)
-  as a fallback when `DewarpData` is absent.
-- `FIELD_ID_GeoLocation_GPSImgDirection`, `FIELD_ID_GeoLocation_GPSImgDirectionRef`,
-  `FIELD_ID_GeoLocation_GPSSpeed`, `FIELD_ID_GeoLocation_GPSSpeedRef`,
-  `FIELD_ID_GeoLocation_GPSTrack`, `FIELD_ID_GeoLocation_GPSTrackRef`,
-  `FIELD_ID_GeoLocation_RtkFlag`, and `FIELD_ID_ShutterType`.
+- **PNG files**: `parseFrom()` reads the EXIF (`eXIf` chunk) and the XMP (`iTXt`
+  chunk), before or after the image and without reading it. Their CRC is
+  verified. A compressed XMP is not read.
+- **WebP files**: `parseFrom()` reads the `EXIF` and `XMP ` chunks the same way,
+  also when the EXIF starts with the `"Exif\0\0"` of a JPEG segment.
+- **Autel drones**: altitude, gimbal angles, flight speed, lens distortion and the
+  RTK and shutter fields below, from the XMP properties they store under the
+  prefix `drone:`.
+- **Accuracy of the position** (`GeoLocation.AccuracyXY`, `AccuracyZ`), so far only
+  read from senseFly and Sentera images:
+  - of an RTK fixed solution, from the `RtkStdLat`, `RtkStdLon` and `RtkStdHgt` of
+    DJI and Autel. With any other `RtkFlag` they are ignored, as they can be just
+    as small although the position is less accurate;
+  - from the EXIF `GPSHPositioningError`, which is horizontal only: `hasAccuracy()`
+    is then false, as it wants both, and `HasField()` tells;
+  - from `Camera:GPSXYAccuracy` and `Camera:GPSZAccuracy`, for any camera.
 
-### Fixed
-- **Autel XMP-before-EXIF segment order**: when `Make` is empty during XMP parsing in a JPEG,
-  detect Autel's `drone:` namespace attributes explicitly so it parses `drone:` instead of falling
-  into `drone-dji:`.
-- `ParseXMP::Parse(uint32_t)` now rejects leading `'+'` signs as well as `'-'`.
-- `DewarpData` and `Camera:PerspectiveDistortion` now share a strict comma-separated list parser
-  that rejects leading, doubled, and trailing commas, exits early on overflow tails, and verifies
-  vector bounds before indexing.
-- `GPSSpeed`, `GPSTrack`, and `GPSImgDirection` reject zero-denominator rationals (`10/0`, `0/0`)
-  instead of returning `0.0`, and `FindGPSSpeedRef()` honors first-occurrence-wins for duplicate
-  tag `0x000C`.
-- PNG scanner skips compressed `iTXt` chunks during the initial scan so they do not consume
-  metadata slots or CRC-read I/O.
-- Documented `AccuracyXY` precedence: RTK fixed (`RtkFlag == 50`) always wins over EXIF
-  `GPSHPositioningError` and `Camera:GPSXYAccuracy`; otherwise whichever of those two is parsed
-  first wins (EXIF precedes XMP in TIFF, JPEG XL, PNG, and WebP).
+  The RTK one wins over the other two, and of these, the first that is parsed.
+- **GPS direction and speed** from EXIF: `GeoLocation.GPSImgDirection`, `GPSTrack` and
+  `GPSSpeed`, the last converted to m/s, with their references `GPSImgDirectionRef`,
+  `GPSTrackRef` and `GPSSpeedRef`, and `hasImgDirection()`, `hasTrack()` and
+  `hasGPSSpeed()`.
+- `GeoLocation.RtkFlag`, with `hasRtkFlag()`, and `ShutterType`, from the XMP of DJI
+  and Autel drones.
+- Lens distortion from the Pix4D `Camera:PerspectiveDistortion`, if there is no
+  `DewarpData`.
+- A `FieldID` for each new field.
 
 ### Changed
-- Shared-library ABI version bumped from `2` to `3` (`TinyEXIF-3.dll` on Windows,
-  `libTinyEXIF.so.3` on Linux, `libTinyEXIF.3.dylib` on macOS) due to new members in `EXIFInfo`
-  and `EXIFInfo::Geolocation_t`.
+- `parseFrom()` succeeds on PNG and WebP files, for which it returned
+  `PARSE_INVALID_JPEG`. A program that also passed it such files now gets their
+  metadata, `Orientation` included.
+- An accuracy that is zero or negative is left absent.
+- **The ABI version of the shared library is 3**, as `EXIFInfo` has new members:
+  `libTinyEXIF.so.3` on Linux, `libTinyEXIF.3.dylib` on macOS, `TinyEXIF-3.dll` with
+  MSVC on Windows. Programs built with an earlier header must be rebuilt.
+
+### Fixed
+- A `DewarpData` list that ends with a comma is malformed, and no longer accepted.
 
 ## [1.3.0] - 2026-12-26
 
