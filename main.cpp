@@ -12,9 +12,9 @@
 
 // Compile-time check that TINYEXIF_VERSION works as documented in TinyEXIF.h:
 // fail the build with a clear message rather than a confusing downstream
-// error if this demo is ever paired with a pre-1.3.0 header.
-#if TINYEXIF_VERSION < 10300
-#error "This demo requires TinyEXIF.h 1.3.0 or later"
+// error if this demo is ever paired with a pre-1.4.0 header.
+#if TINYEXIF_VERSION < 10400
+#error "This demo requires TinyEXIF.h 1.4.0 or later"
 #endif
 static_assert(sizeof(TINYEXIF_VERSION_STRING) > 1, "TINYEXIF_VERSION_STRING must be a non-empty string literal");
 
@@ -37,6 +37,16 @@ static void PrintEscaped(const char* label, const std::string& value) {
 	if (value.empty()) return;
 	std::cout << label;
 	PrintEscaped(std::cout, value);
+	std::cout << "\n";
+}
+
+// Print an angle and what it is relative to: 'T' for true north, 'M' for magnetic north, 0 if unknown
+static void PrintDirection(const char* label, double degrees, uint8_t ref) {
+	std::cout << label << degrees;
+	if (ref != 0) {
+		std::cout << " ";
+		PrintEscaped(std::cout, std::string(1, (char)ref));
+	}
 	std::cout << "\n";
 }
 
@@ -100,6 +110,7 @@ int main(int argc, const char** argv)
 	PrintEscaped("DateTimeDigitized ", imageEXIF.DateTimeDigitized);
 	PrintEscaped("SubSecTimeOriginal ", imageEXIF.SubSecTimeOriginal);
 	PrintEscaped("Copyright ", imageEXIF.Copyright);
+	PrintEscaped("ShutterType ", imageEXIF.ShutterType);
 	std::cout << "ExposureTime " << std::setprecision(10) << imageEXIF.ExposureTime << " s" << "\n";
 	std::cout << "FNumber " << imageEXIF.FNumber << "\n";
 	std::cout << "ExposureProgram " << imageEXIF.ExposureProgram << "\n";
@@ -168,6 +179,14 @@ int main(int argc, const char** argv)
 		std::cout << "GeoLocation.GPSAccuracy XY " << imageEXIF.GeoLocation.AccuracyXY << " m" << " Z " << imageEXIF.GeoLocation.AccuracyZ << " m" << "\n";
 	std::cout << "GeoLocation.GPSDOP " << imageEXIF.GeoLocation.GPSDOP << "\n";
 	std::cout << "GeoLocation.GPSDifferential " << imageEXIF.GeoLocation.GPSDifferential << "\n";
+	if (imageEXIF.GeoLocation.hasImgDirection())
+		PrintDirection("GeoLocation.GPSImgDirection ", imageEXIF.GeoLocation.GPSImgDirection, imageEXIF.GeoLocation.GPSImgDirectionRef);
+	if (imageEXIF.GeoLocation.hasGPSSpeed())
+		std::cout << "GeoLocation.GPSSpeed " << imageEXIF.GeoLocation.GPSSpeed << " m/s" << "\n";
+	if (imageEXIF.GeoLocation.hasTrack())
+		PrintDirection("GeoLocation.GPSTrack ", imageEXIF.GeoLocation.GPSTrack, imageEXIF.GeoLocation.GPSTrackRef);
+	if (imageEXIF.GeoLocation.hasRtkFlag())
+		std::cout << "GeoLocation.RtkFlag " << imageEXIF.GeoLocation.RtkFlag << "\n";
 	PrintEscaped("GeoLocation.GPSMapDatum ", imageEXIF.GeoLocation.GPSMapDatum);
 	PrintEscaped("GeoLocation.GPSTimeStamp ", imageEXIF.GeoLocation.GPSTimeStamp);
 	PrintEscaped("GeoLocation.GPSDateStamp ", imageEXIF.GeoLocation.GPSDateStamp);

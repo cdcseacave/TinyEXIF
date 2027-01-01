@@ -1,6 +1,6 @@
 /*
   TinyEXIF.h -- A simple ISO C++ library to parse basic EXIF and XMP
-                information from JPEG, TIFF and JPEG XL files.
+                information from JPEG, TIFF, JPEG XL, PNG and WebP files.
 
   Copyright (c) 2015-2025 Seacave
   cdc.seacave@gmail.com
@@ -16,7 +16,7 @@
 #include <vector>
 
 #define TINYEXIF_MAJOR_VERSION 1
-#define TINYEXIF_MINOR_VERSION 3
+#define TINYEXIF_MINOR_VERSION 4
 #define TINYEXIF_PATCH_VERSION 0
 
 // TINYEXIF_VERSION_STRING and TINYEXIF_VERSION are derived from the three
@@ -57,7 +57,7 @@ namespace TinyEXIF {
 
 enum ErrorCode {
 	PARSE_SUCCESS           = 0, // Parse EXIF and/or XMP was successful
-	PARSE_INVALID_JPEG      = 1, // Not a file of a known format (JPEG, TIFF, JPEG XL), or an invalid JPEG file
+	PARSE_INVALID_JPEG      = 1, // Not a file of a known format (JPEG, TIFF, JPEG XL, PNG, WebP), or an invalid JPEG file
 	PARSE_UNKNOWN_BYTEALIGN = 2, // Byte alignment specified in EXIF file was unknown (neither Motorola nor Intel)
 	PARSE_ABSENT_DATA       = 3, // No EXIF and/or XMP data found in the file
 	PARSE_CORRUPT_DATA      = 4, // EXIF and/or XMP header was found, but data was corrupted
@@ -190,6 +190,15 @@ enum FieldID {
 	// of a compressed XMP box is not known, but in a JPEG XL it is XMP by definition
 	FIELD_ID_CompressedEXIF,
 	FIELD_ID_CompressedXMP,
+	// added in 1.4.0
+	FIELD_ID_GeoLocation_GPSImgDirection,
+	FIELD_ID_GeoLocation_GPSImgDirectionRef,
+	FIELD_ID_GeoLocation_GPSSpeed,
+	FIELD_ID_GeoLocation_GPSSpeedRef,
+	FIELD_ID_GeoLocation_GPSTrack,
+	FIELD_ID_GeoLocation_GPSTrackRef,
+	FIELD_ID_GeoLocation_RtkFlag,
+	FIELD_ID_ShutterType,
 	FIELD_ID_COUNT                      // number of known fields; not a field itself
 };
 
@@ -261,8 +270,8 @@ public:
 typedef bool (*EXIFDecompressor)(const uint8_t* data, size_t length, std::vector<uint8_t>& output, size_t maxLength, void* userData);
 
 //
-// Class responsible for storing and parsing EXIF & XMP metadata from JPEG, TIFF and
-// JPEG XL files
+// Class responsible for storing and parsing EXIF & XMP metadata from JPEG, TIFF,
+// JPEG XL, PNG and WebP files
 //
 class TINYEXIF_LIB EXIFInfo {
 public:
@@ -272,11 +281,11 @@ public:
 	EXIFInfo(const uint8_t* data, unsigned length);
 
 	// Parsing function for an entire image file: a JPEG, a TIFF or BigTIFF, of which only
-	// the first IFD with its Exif and GPS sub-IFDs is read, or a JPEG XL; its first bytes
-	// tell which. HEIF and AVIF files are not read: extract their items and give them to
-	// parseFromEXIFBox() and parseFromXMPSegmentXML(). An EXIFStream can only be a JPEG,
-	// and so can an std::istream that is not seekable. If the file is not a JPEG, the
-	// position an std::istream is left at is unspecified.
+	// the first IFD with its Exif and GPS sub-IFDs is read, a JPEG XL, a PNG or a WebP;
+	// its first bytes tell which. HEIF and AVIF files are not read: extract their items and
+	// give them to parseFromEXIFBox() and parseFromXMPSegmentXML(). An EXIFStream can only
+	// be a JPEG, and so can an std::istream that is not seekable. If the file is not a JPEG,
+	// the position an std::istream is left at is unspecified.
 	//
 	// PARAM 'stream': Interface to fetch the image file, starting at its current position.
 	// PARAM 'source': Interface to read the image file at any position.
@@ -340,13 +349,23 @@ private:
 	int parseFromTIFFFile(EXIFSource& source);
 	// Parse a JPEG XL container.
 	int parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor, void* userData);
+	// Parse a PNG file.
+	int parseFromPNGFile(EXIFSource& source);
+	// Parse a WebP file.
+	int parseFromWebPFile(EXIFSource& source);
+	// Parse an EXIF block that may or may not start with "Exif\0\0".
+	int parseFromEXIFBlock(const uint8_t* buf, unsigned len);
+	// Parse the metadata blocks found by scanning a JPEG XL, PNG or WebP file.
+	struct MetadataBlocks;
+	template <typename Reader>
+	int parseFromBlocks(const MetadataBlocks& blocks, const Reader& read, int (EXIFInfo::*parseEXIF)(const uint8_t*, unsigned));
 	// Parse tag as Image IFD; the sub-IFD offsets are 64bit as they are read from
 	// attacker controlled data and must be range checked before being used.
 	void parseIFDImage(EntryParser&, uint64_t&, uint64_t&);
 	// Parse tag as Exif IFD.
 	void parseIFDExif(EntryParser&);
-	// Parse tag as GPS IFD.
-	void parseIFDGPS(EntryParser&);
+	// Parse tag as GPS IFD; 'speedUnit' is the unit of its speed in meters/second, 0 if not valid.
+	void parseIFDGPS(EntryParser&, double speedUnit);
 	// Parse tag as MakerNote IFD.
 	void parseIFDMakerNote(EntryParser&);
 	// Parse the MPF index, given the stream offset of its TIFF header.
@@ -403,6 +422,7 @@ public:
 	std::string DateTimeDigitized;      // Digitization date and time (may not exist)
 	std::string SubSecTimeOriginal;     // Sub-second time that original picture was taken
 	std::string Copyright;              // File copyright information
+	std::string ShutterType;            // Shutter type of DJI and Autel drones, e.g. "Mechanical" or "Electronic" (may not exist)
 	double ExposureTime;                // Exposure time in seconds
 	double FNumber;                     // F/stop
 	uint16_t ExposureProgram;           // Exposure program
@@ -529,12 +549,29 @@ public:
 		double SpeedX;                  // Flight speed on X in meters/second
 		double SpeedY;                  // Flight speed on Y in meters/second
 		double SpeedZ;                  // Flight speed on Z in meters/second
-		double AccuracyXY;              // GPS accuracy on XY in meters
+		double AccuracyXY;              // GPS accuracy on XY in meters: that of an RTK fixed solution if there is one, or else
+										// the first parsed of GPSHPositioningError (EXIF) and Camera:GPSXYAccuracy (XMP)
 		double AccuracyZ;               // GPS accuracy on Z in meters
 		double GPSDOP;                  // GPS DOP (data degree of precision)
 		uint16_t GPSDifferential;       // Differential correction applied to the GPS receiver (may not exist)
 										// 0: measurement without differential correction
 										// 1: differential correction applied 
+		double GPSImgDirection;         // Direction of the image when captured, in degrees [0, 360]
+		uint8_t GPSImgDirectionRef;     // Reference of GPSImgDirection (may not exist)
+										// 'T': true north
+										// 'M': magnetic north
+		double GPSSpeed;                // Speed of the GPS receiver, converted to meters/second
+		uint8_t GPSSpeedRef;            // Unit GPSSpeed is stored in (may not exist, which means km/h)
+										// 'K': km/h
+										// 'M': mph
+										// 'N': knots
+		double GPSTrack;                // Direction of movement of the GPS receiver, in degrees [0, 360]
+		uint8_t GPSTrackRef;            // Reference of GPSTrack, as GPSImgDirectionRef (may not exist)
+		uint32_t RtkFlag;               // State of the RTK solution of DJI and Autel drones (may not exist)
+										// 0: no position
+										// 16: single point, without corrections
+										// 34: float solution
+										// 50: fixed solution
 		std::string GPSMapDatum;        // Geodetic survey data (may not exist)
 		std::string GPSTimeStamp;       // Time as UTC (Coordinated Universal Time) (may not exist)
 		std::string GPSDateStamp;       // A character string recording date and time information relative to UTC (Coordinated Universal Time) YYYY:MM:DD (may not exist)
@@ -550,7 +587,11 @@ public:
 		bool hasRelativeAltitude()const;// Return true if (rel_alt) is available
 		bool hasOrientation() const;    // Return true if (roll,yaw,pitch) is available
 		bool hasSpeed() const;          // Return true if (speedX,speedY,speedZ) is available
-		bool hasAccuracy() const;       // Return true if (accuracyXY,accuracyZ) is available
+		bool hasAccuracy() const;       // Return true if both accuracyXY and accuracyZ are available; use HasField() for one alone
+		bool hasImgDirection() const;   // Return true if GPSImgDirection is available
+		bool hasGPSSpeed() const;       // Return true if GPSSpeed is available
+		bool hasTrack() const;          // Return true if GPSTrack is available
+		bool hasRtkFlag() const;        // Return true if RtkFlag is available
 	} GeoLocation;
 	struct TINYEXIF_LIB GPano_t {       // Spherical metadata. https://developers.google.com/streetview/spherical-metadata
 		double PosePitchDegrees;        // Pitch, measured in degrees above the horizon, for the center in the image. Value must be >= -90 and <= 90.

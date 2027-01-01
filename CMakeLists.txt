@@ -56,9 +56,9 @@ message(STATUS "TinyEXIF version (from TinyEXIF.h): ${TinyEXIF_VERSION}")
 ################################
 # lib version is set in TinyEXIF.h; see above
 project(TinyEXIF VERSION ${TinyEXIF_VERSION})
-# 1.2.0 adds data members to EXIFInfo, so binaries built with an older header
+# 1.4.0 adds data members to EXIFInfo, so binaries built with an older header
 # must not load this library. The ABI version is independent of the API version.
-set(GENERIC_LIB_SOVERSION "2")
+set(GENERIC_LIB_SOVERSION "3")
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)

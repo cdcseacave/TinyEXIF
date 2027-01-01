@@ -47,6 +47,8 @@ GeoLocation.YawDegree -58.8
 GeoLocation.SpeedX 0 m/s
 GeoLocation.SpeedY 0 m/s
 GeoLocation.SpeedZ 0 m/s
+GeoLocation.GPSAccuracy XY 0.01549516376 m Z 0.02082 m
 GeoLocation.GPSDOP 0
 GeoLocation.GPSDifferential 0
+GeoLocation.RtkFlag 50
 Distortion.DewarpFlag 1

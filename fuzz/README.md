@@ -2,7 +2,7 @@
 
 `fuzz_exif.cpp` is a [libFuzzer](https://llvm.org/docs/LibFuzzer.html) harness over
 `TinyEXIF::EXIFInfo::parseFrom(const uint8_t* data, unsigned length)` -- the same entry point
-an attacker-supplied JPEG reaches. Three memory-safety reports against this parser (#25, #26,
+an attacker-supplied image reaches. Three memory-safety reports against this parser (#25, #26,
 and the 1.1.0 bounds-check pass) were all the same bug class: an attacker-controlled offset or
 length trusted without validation. This harness is how the next one gets caught before it
 reaches an issue tracker.
@@ -54,7 +54,7 @@ photos under `Samples/` and the crafted out-of-bounds regression inputs under `S
 
 ```
 mkdir -p /tmp/tinyexif-corpus
-cp Samples/*.jpg Samples/fuzz/*.jpg Samples/fuzz/*.tif Samples/fuzz/*.jxl /tmp/tinyexif-corpus/
+cp Samples/*.jpg Samples/fuzz/*.{jpg,tif,jxl,png,webp} /tmp/tinyexif-corpus/
 
 ./build-fuzz/TinyEXIFfuzzer -max_total_time=60 -print_final_stats=1 /tmp/tinyexif-corpus
 ```
@@ -71,7 +71,7 @@ put them somewhere deliberate.
 ## Without Clang
 
 `TinyEXIFtests --mutate COUNT [file...]` (built with `-DBUILD_TESTS=ON`) parses random corruptions
-of the TIFF, BigTIFF and JPEG XL files it generates and of the given ones. It has no coverage
+of the TIFF, BigTIFF, JPEG XL, PNG and WebP files it generates and of the given ones. It has no coverage
 feedback, but it builds with any compiler, e.g. under AddressSanitizer with MSVC. The corruptions are
 the same on every platform. A failure names the index of its corruption, which `--start INDEX`
 repeats, given the same files.

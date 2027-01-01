@@ -1,6 +1,6 @@
 /*
   TinyEXIF.cpp -- A simple ISO C++ library to parse basic EXIF and XMP
-                  information from JPEG, TIFF and JPEG XL files.
+                  information from JPEG, TIFF, JPEG XL, PNG and WebP files.
 
   Copyright (c) 2015-2025 Seacave
   cdc.seacave@gmail.com
@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <bitset>
 #include <iostream>
-#include <sstream>
 
 #ifndef TINYEXIF_NO_XMP_SUPPORT
 #include <tinyxml2.h>
@@ -205,6 +204,8 @@ enum JPEG_MARKERS {
 // Size of the largest XMP packet parsed, in bytes; that of a camera is a few KB, and a JPEG
 // segment holds 64 KB. The memory taken by its XML tree is many times its size.
 static const uint32_t MAX_XMP_SIZE = 1024*1024;
+// Size of the largest EXIF block parsed out of a JPEG XL, PNG or WebP file, in bytes, both compressed and not
+static const uint32_t MAX_EXIF_SIZE = 16*1024*1024;
 
 // Store 'value' in 'field' only if it is finite. Every floating point field must hold
 // a finite value or none: inf and NaN from a crafted file would otherwise read back as
@@ -215,6 +216,11 @@ static bool AssignFinite(double& field, double value) {
 		return false;
 	field = value;
 	return true;
+}
+
+// Same as above, for a value that must be positive too, as an accuracy: one of 0 is unknown
+static bool AssignPositiveFinite(double& field, double value) {
+	return value > 0.0 && AssignFinite(field, value);
 }
 
 
@@ -355,6 +361,16 @@ public:
 		if (!InBounds(offset, 8))
 			return false;
 		val = parseRational(buf + (size_t)offset, alignIntel, IsSRational());
+		return true;
+	}
+	// Fetch a rational that must be in the range [0, max]; one with a zero denominator, which
+	// Fetch() reads as 0, fails too, so that it is not taken for a valid 0
+	bool FetchUpTo(double max, double& val) const {
+		double value(0);
+		const uint64_t offset = GetSubIFD();
+		if (!Fetch(value) || parse32(buf + (size_t)offset + 4, alignIntel) == 0 || value < 0 || value > max)
+			return false;
+		val = value;
 		return true;
 	}
 	bool Fetch(double& val, uint32_t idx) const {
@@ -571,6 +587,14 @@ static const char* const g_FieldNames[] = {
 	"MPImages",
 	"CompressedEXIF",
 	"CompressedXMP",
+	"GeoLocation.GPSImgDirection",
+	"GeoLocation.GPSImgDirectionRef",
+	"GeoLocation.GPSSpeed",
+	"GeoLocation.GPSSpeedRef",
+	"GeoLocation.GPSTrack",
+	"GeoLocation.GPSTrackRef",
+	"GeoLocation.RtkFlag",
+	"ShutterType",
 };
 static_assert(sizeof(g_FieldNames)/sizeof(g_FieldNames[0]) == (size_t)FIELD_ID_COUNT,
 	"g_FieldNames must have exactly one entry per FieldID");
@@ -995,8 +1019,29 @@ static bool IsGPSMeasurementVoid(EntryParser& parser, unsigned offs, unsigned nu
 	return false;
 }
 
+// Length in meters/second of the unit GPSSpeed is stored in, given by GPSSpeedRef, which can
+// be anywhere in the GPS IFD whose entries start at 'offs': km/h if there is none, as EXIF
+// defines, and 0 if it is not valid. Only the first entry of the tag counts.
+static double FindGPSSpeedUnit(EntryParser& parser, unsigned offs, unsigned num_entries) {
+	uint8_t ref('K');
+	parser.Init(offs);
+	while (num_entries-- > 0 && parser.ParseTag()) {
+		if (parser.GetTag() == 12) {
+			if (!parser.Fetch(ref))
+				return 0;
+			break;
+		}
+	}
+	switch (toupper(ref)) {
+	case 'K': return 1000.0 / 3600; // km/h
+	case 'M': return 1609.344 / 3600; // mph
+	case 'N': return 1852.0 / 3600; // knots
+	}
+	return 0;
+}
+
 // Parse tag as GPS IFD
-void EXIFInfo::parseIFDGPS(EntryParser& parser) {
+void EXIFInfo::parseIFDGPS(EntryParser& parser, double speedUnit) {
 	switch (parser.GetTag()) {
 	case 1:
 		// GPS north or south
@@ -1060,6 +1105,37 @@ void EXIFInfo::parseIFDGPS(EntryParser& parser) {
 		SetFieldIf(FIELD_ID_GeoLocation_GPSDOP, parser.Fetch(GeoLocation.GPSDOP));
 		break;
 
+	case 12:
+		// GPS speed unit: 'K' for km/h, 'M' for mph, 'N' for knots
+		SetFieldIf(FIELD_ID_GeoLocation_GPSSpeedRef, parser.Fetch(GeoLocation.GPSSpeedRef));
+		break;
+
+	case 13:
+		// Speed of the GPS receiver
+		if (speedUnit > 0 && SetFieldIf(FIELD_ID_GeoLocation_GPSSpeed, parser.FetchUpTo(UINT32_MAX, GeoLocation.GPSSpeed)))
+			GeoLocation.GPSSpeed *= speedUnit;
+		break;
+
+	case 14:
+		// Reference of the direction of movement: 'T' for true north, 'M' for magnetic north
+		SetFieldIf(FIELD_ID_GeoLocation_GPSTrackRef, parser.Fetch(GeoLocation.GPSTrackRef));
+		break;
+
+	case 15:
+		// Direction of movement of the GPS receiver
+		SetFieldIf(FIELD_ID_GeoLocation_GPSTrack, parser.FetchUpTo(360, GeoLocation.GPSTrack));
+		break;
+
+	case 16:
+		// Reference of the direction of the image: 'T' for true north, 'M' for magnetic north
+		SetFieldIf(FIELD_ID_GeoLocation_GPSImgDirectionRef, parser.Fetch(GeoLocation.GPSImgDirectionRef));
+		break;
+
+	case 17:
+		// Direction of the image when it was captured
+		SetFieldIf(FIELD_ID_GeoLocation_GPSImgDirection, parser.FetchUpTo(360, GeoLocation.GPSImgDirection));
+		break;
+
 	case 18:
 		// GPS geodetic survey data
 		SetFieldIf(FIELD_ID_GeoLocation_GPSMapDatum, parser.Fetch(GeoLocation.GPSMapDatum));
@@ -1074,6 +1150,13 @@ void EXIFInfo::parseIFDGPS(EntryParser& parser) {
 		// GPS differential indicates whether differential correction is applied to the GPS receiver
 		SetFieldIf(FIELD_ID_GeoLocation_GPSDifferential, parser.Fetch(GeoLocation.GPSDifferential));
 		break;
+
+	case 31: {
+		// GPS horizontal positioning error; an XMP read before it can have a better accuracy
+		double error(0);
+		if (!HasField(FIELD_ID_GeoLocation_AccuracyXY))
+			SetFieldIf(FIELD_ID_GeoLocation_AccuracyXY, parser.Fetch(error) && AssignPositiveFinite(GeoLocation.AccuracyXY, error));
+		break; }
 	}
 }
 
@@ -1233,8 +1316,11 @@ enum FileFormat {
 	FORMAT_TIFF, // BigTIFF included
 	FORMAT_JXL, // JPEG XL container
 	FORMAT_JXL_CODESTREAM, // JPEG XL image data alone
+	FORMAT_PNG,
+	FORMAT_WEBP,
 };
 static const uint8_t JXL_SIGNATURE[12] = {0, 0, 0, 12, 'J', 'X', 'L', ' ', 0x0d, 0x0a, 0x87, 0x0a};
+static const uint8_t PNG_SIGNATURE[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
 static FileFormat DetectFormat(const uint8_t* buf, unsigned len) {
 	if (len >= 2 && buf[0] == JM_START && buf[1] == JM_SOI)
 		return FORMAT_JPEG;
@@ -1247,6 +1333,10 @@ static FileFormat DetectFormat(const uint8_t* buf, unsigned len) {
 		return FORMAT_JXL_CODESTREAM;
 	if (len >= sizeof(JXL_SIGNATURE) && std::equal(JXL_SIGNATURE, JXL_SIGNATURE+sizeof(JXL_SIGNATURE), buf))
 		return FORMAT_JXL;
+	if (len >= sizeof(PNG_SIGNATURE) && std::equal(PNG_SIGNATURE, PNG_SIGNATURE+sizeof(PNG_SIGNATURE), buf))
+		return FORMAT_PNG;
+	if (len >= 12 && std::equal(buf, buf+4, "RIFF") && std::equal(buf+8, buf+12, "WEBP"))
+		return FORMAT_WEBP;
 	return FORMAT_UNKNOWN;
 }
 
@@ -1407,6 +1497,10 @@ int EXIFInfo::parseFrom(EXIFSource& source, EXIFDecompressor decompressor, void*
 		return parseFromTIFFFile(source);
 	case FORMAT_JXL:
 		return parseFromJXLFile(source, decompressor, userData);
+	case FORMAT_PNG:
+		return parseFromPNGFile(source);
+	case FORMAT_WEBP:
+		return parseFromWebPFile(source);
 	case FORMAT_JXL_CODESTREAM:
 		return PARSE_BARE_CODESTREAM;
 	case FORMAT_UNKNOWN:
@@ -1526,8 +1620,12 @@ int EXIFInfo::parseFromEXIFBox(const uint8_t* buf, unsigned len) {
 	buf += 4 + tiff_header_offset;
 	len -= 4 + tiff_header_offset;
 	// some writers keep the "Exif\0\0" of a JPEG segment without counting it in the offset
+	return parseFromEXIFBlock(buf, len);
+}
+
+int EXIFInfo::parseFromEXIFBlock(const uint8_t* buf, unsigned len) {
 	const int ret = parseFromEXIFSegment(buf, len);
-	return ret == PARSE_ABSENT_DATA ? parseTIFF(buf, len, 0) : ret;
+	return ret == PARSE_ABSENT_DATA ? parseFromTIFFBlock(buf, len) : ret;
 }
 
 //
@@ -1595,8 +1693,10 @@ int EXIFInfo::parseTIFF(const uint8_t* buf, unsigned len, unsigned tiff_header_s
 		num_entries = EntryParser::parse16(buf + offs, alignIntel);
 		if (!parser.InBounds((uint64_t)offs + 2, 12 * num_entries))
 			return PARSE_CORRUPT_DATA;
-		// GPSStatus follows the position tags, so it is looked up first
+		// GPSStatus follows the position tags, and GPSSpeedRef can follow GPSSpeed, so both
+		// are looked up first
 		const bool positionVoid(IsGPSMeasurementVoid(parser, offs+2, num_entries));
+		const double speedUnit(FindGPSSpeedUnit(parser, offs+2, num_entries));
 		parser.Init(offs+2);
 		while (num_entries-- > 0) {
 			if (!parser.ParseTag())
@@ -1604,7 +1704,7 @@ int EXIFInfo::parseTIFF(const uint8_t* buf, unsigned len, unsigned tiff_header_s
 			if (parser.IsDuplicateTag())
 				continue;
 			if (!positionVoid || !IsGPSPositionTag(parser.GetTag()))
-				parseIFDGPS(parser);
+				parseIFDGPS(parser, speedUnit);
 		}
 		GeoLocation.parseCoords();
 	}
@@ -1833,53 +1933,111 @@ int EXIFInfo::parseFromTIFFFile(EXIFSource& source) {
 	return PARSE_SUCCESS;
 }
 
+// The type of a chunk, as the number its 4 characters make in a big-endian file
+static constexpr uint32_t ChunkType(const char (&type)[5]) {
+	return ((uint32_t)(uint8_t)type[0]<<24) | ((uint32_t)(uint8_t)type[1]<<16) | ((uint32_t)(uint8_t)type[2]<<8) | (uint8_t)type[3];
+}
+
+//
+// The metadata found in a file made of chunks: JPEG XL, PNG or WebP. The metadata can be before
+// or after the image, so the file is first scanned from chunk to chunk, reading only their
+// headers, and the blocks it lists here are then parsed by parseFromBlocks(). A malformed
+// chunk ends the scan, as the position of the next one is unknown; what was found before it
+// is still good.
+//
+struct EXIFInfo::MetadataBlocks {
+	struct Block {
+		uint64_t offset, size; // of the content
+		uint32_t type; // of the chunk
+		// Read the content as it is in the file; an empty block is as corrupt as one that is too large
+		int Read(EXIFSource& source, uint32_t maxSize, std::vector<uint8_t>& data) const {
+			return size != 0 && size <= maxSize && ReadSource(source, offset, size, data) ? PARSE_SUCCESS : PARSE_CORRUPT_DATA;
+		}
+	};
+	static const unsigned MAX_CHUNKS = 65536; // of a file; an image can be split in many
+	static const unsigned MAX_BLOCKS = 8; // of each kind; tried until one can be parsed
+
+	static void Add(std::vector<Block>& blocks, const Block& block) {
+		if (blocks.size() < MAX_BLOCKS)
+			blocks.push_back(block);
+	}
+
+	std::vector<Block> exifs, xmps;
+};
+
+//
+// Parse the first EXIF and the first XMP block that can be: the EXIF first, wherever it is in
+// the file, as the XMP parser needs the camera maker.
+//
+// PARAM: 'read' int(const Block& block, uint32_t maxSize, std::vector<uint8_t>& data):
+//        reads the content of a block, at most 'maxSize' bytes once ready to be parsed
+// PARAM: 'parseEXIF' parses the content of an EXIF block
+//
+template <typename Reader>
+int EXIFInfo::parseFromBlocks(const MetadataBlocks& blocks, const Reader& read, int (EXIFInfo::*parseEXIF)(const uint8_t*, unsigned)) {
+	int error(PARSE_ABSENT_DATA);
+	const auto setError = [&error](int ret) {
+		// that a decompressor is missing matters the most, as the caller can do something about it
+		if (error == PARSE_ABSENT_DATA || ret == PARSE_COMPRESSED_DATA)
+			error = ret;
+	};
+	std::vector<uint8_t> data;
+	bool isCompressed(false);
+	for (const MetadataBlocks::Block& block: blocks.exifs) {
+		int ret(read(block, MAX_EXIF_SIZE, data));
+		if (ret == PARSE_SUCCESS) {
+			ret = (this->*parseEXIF)(data.data(), (unsigned)data.size());
+			if (ret == PARSE_SUCCESS) {
+				Fields |= FIELD_EXIF;
+				break;
+			}
+			clear(); // what the block gave before it turned out to be corrupt
+		}
+		setError(ret);
+		if (ret == PARSE_COMPRESSED_DATA)
+			isCompressed = true;
+	}
+	SetFieldIf(FIELD_ID_CompressedEXIF, isCompressed);
+#ifndef TINYEXIF_NO_XMP_SUPPORT
+	uint32_t maxSize(MAX_XMP_SIZE); // of all the blocks tried, so that several take no longer than one
+	for (const MetadataBlocks::Block& block: blocks.xmps) {
+		if (Fields & FIELD_XMP)
+			break;
+		int ret(read(block, maxSize, data));
+		if (ret == PARSE_SUCCESS) {
+			maxSize -= (uint32_t)data.size();
+			ret = parseFromXMPSegmentXML((const char*)data.data(), (unsigned)data.size());
+		}
+		if (ret == PARSE_SUCCESS)
+			Fields |= FIELD_XMP;
+		else
+			setError(ret);
+		SetFieldIf(FIELD_ID_CompressedXMP, ret == PARSE_COMPRESSED_DATA);
+	}
+#endif // TINYEXIF_NO_XMP_SUPPORT
+	return (Fields & FIELD_ALL) ? (int)PARSE_SUCCESS : error;
+}
+
 //
 // Parse a JPEG XL container (ISO/IEC 18181-2), a sequence of boxes:
 //  4 bytes: size of the box, header included; 1 if it is in the 8 bytes that follow the
 //           type, 0 if the box extends to the end of the file
 //  4 bytes: type
-// The metadata boxes can be before or after the ones holding the image, which are skipped
-// without being read:
+// The metadata is in the boxes:
 //  "Exif": see parseFromEXIFBox()
 //  "xml ": an XML document, most often the XMP packet
 //  "brob": the 4-byte type of another box, then its content, compressed with Brotli
 //
 int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor, void* userData) {
-	const unsigned MAX_BOXES = 65536; // an image can be split in many
-	const unsigned MAX_METADATA_BOXES = 8; // of each type; tried until one can be parsed
-	const uint32_t MAX_EXIF_SIZE = 16*1024*1024; // of an EXIF box, both compressed and not
-	struct Box {
-		uint64_t offset, size; // of the content
-		bool compressed;
-		// Read the content, and decompress it if it has to be
-		int Read(EXIFSource& source, uint32_t maxSize, EXIFDecompressor decompressor, void* userData, std::vector<uint8_t>& data) const {
-			if (size == 0) // not even a compressed box can be empty
-				return PARSE_CORRUPT_DATA;
-			if (compressed && decompressor == NULL)
-				return PARSE_COMPRESSED_DATA;
-			if (size > maxSize || !ReadSource(source, offset, size, data))
-				return PARSE_CORRUPT_DATA;
-			if (compressed) {
-				std::vector<uint8_t> output;
-				if (!decompressor(data.data(), data.size(), output, maxSize, userData) || output.size() > maxSize)
-					return PARSE_CORRUPT_DATA;
-				data.swap(output);
-			}
-			return data.empty() ? PARSE_CORRUPT_DATA : PARSE_SUCCESS;
-		}
-	};
-	std::vector<Box> exifs, xmls;
+	MetadataBlocks blocks;
 	const uint64_t fileSize(source.GetSize());
 	uint64_t position(sizeof(JXL_SIGNATURE));
 	std::vector<uint8_t> header;
-	// a malformed box ends the search, as the position of the next one is unknown; what was
-	// found before it is still good
-	for (unsigned i=0; i<MAX_BOXES && position<fileSize; ++i) {
-		if (!ReadSource(source, position, 8, header))
-			break;
+	for (unsigned i=0; i<MetadataBlocks::MAX_CHUNKS && ReadSource(source, position, 8, header); ++i) {
 		uint64_t size(EntryParser::parse32(header.data(), false));
 		uint32_t headerSize(8);
-		uint32_t type(EntryParser::parse32(&header[4], false));
+		MetadataBlocks::Block block;
+		block.type = EntryParser::parse32(&header[4], false);
 		if (size == 1) {
 			if (!ReadSource(source, position + 8, 8, header))
 				break;
@@ -1891,67 +2049,156 @@ int EXIFInfo::parseFromJXLFile(EXIFSource& source, EXIFDecompressor decompressor
 		}
 		if (size < headerSize || size > fileSize - position)
 			break;
-		Box box = {position + headerSize, size - headerSize, false};
-		if (type == 0x62726f62) { // "brob"
-			if (box.size < 4) {
-				position += size;
+		block.offset = position + headerSize;
+		block.size = size - headerSize;
+		position += size;
+		uint32_t type(block.type); // of the content
+		if (type == ChunkType("brob")) {
+			if (block.size < 4)
 				continue;
-			}
-			if (!ReadSource(source, box.offset, 4, header))
+			if (!ReadSource(source, block.offset, 4, header))
 				break;
 			type = EntryParser::parse32(header.data(), false);
-			box.offset += 4;
-			box.size -= 4;
-			box.compressed = true;
+			block.offset += 4;
+			block.size -= 4;
 		}
-		if (type == 0x45786966 && exifs.size() < MAX_METADATA_BOXES) // "Exif"
-			exifs.push_back(box);
+		if (type == ChunkType("Exif"))
+			MetadataBlocks::Add(blocks.exifs, block);
 		else
-		if (type == 0x786d6c20 && xmls.size() < MAX_METADATA_BOXES) // "xml "
-			xmls.push_back(box);
-		position += size;
+		if (type == ChunkType("xml "))
+			MetadataBlocks::Add(blocks.xmps, block);
 	}
 
-	// the EXIF first, wherever it is, as the XMP parser needs the camera maker
-	int error(PARSE_ABSENT_DATA);
-	const auto setError = [&error](int ret) {
-		// that a decompressor is missing matters the most, as the caller can do something about it
-		if (error == PARSE_ABSENT_DATA || ret == PARSE_COMPRESSED_DATA)
-			error = ret;
+	const auto read = [&](const MetadataBlocks::Block& block, uint32_t maxSize, std::vector<uint8_t>& data) -> int {
+		const bool isCompressed(block.type == ChunkType("brob"));
+		if (isCompressed && block.size != 0 && decompressor == NULL)
+			return PARSE_COMPRESSED_DATA;
+		const int ret(block.Read(source, maxSize, data));
+		if (ret != PARSE_SUCCESS || !isCompressed)
+			return ret;
+		std::vector<uint8_t> output;
+		if (!decompressor(data.data(), data.size(), output, maxSize, userData) || output.empty() || output.size() > maxSize)
+			return PARSE_CORRUPT_DATA;
+		data.swap(output);
+		return PARSE_SUCCESS;
 	};
-	std::vector<uint8_t> data;
-	bool isCompressed(false);
-	for (const Box& box: exifs) {
-		int ret(box.Read(source, MAX_EXIF_SIZE, decompressor, userData, data));
-		if (ret == PARSE_SUCCESS) {
-			ret = parseFromEXIFBox(data.data(), (unsigned)data.size());
-			if (ret == PARSE_SUCCESS) {
-				Fields |= FIELD_EXIF;
-				break;
-			}
-			clear(); // what the box gave before it turned out to be corrupt
-		}
-		setError(ret);
-		if (ret == PARSE_COMPRESSED_DATA)
-			isCompressed = true;
-	}
-	SetFieldIf(FIELD_ID_CompressedEXIF, isCompressed);
-#ifndef TINYEXIF_NO_XMP_SUPPORT
-	uint32_t maxSize(MAX_XMP_SIZE); // of all the boxes tried, so that several take no longer than one
-	for (const Box& box: xmls) {
-		if (Fields & FIELD_XMP)
+	return parseFromBlocks(blocks, read, &EXIFInfo::parseFromEXIFBox);
+}
+
+// CRC-32 of a PNG chunk (ISO/IEC 15948, Annex D): of its type and its content
+static uint32_t PNGCRC32(uint32_t type, const std::vector<uint8_t>& data) {
+	// the CRC of each half of a byte
+	static const uint32_t table[16] = {
+		0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+		0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c
+	};
+	uint32_t crc(0xffffffff);
+	const auto add = [&crc](uint8_t byte) {
+		crc = table[(crc ^ byte) & 0x0f] ^ (crc >> 4);
+		crc = table[(crc ^ (byte >> 4)) & 0x0f] ^ (crc >> 4);
+	};
+	for (int shift=24; shift>=0; shift-=8)
+		add((uint8_t)(type >> shift));
+	for (uint8_t byte: data)
+		add(byte);
+	return ~crc;
+}
+
+//
+// Parse a PNG file (ISO/IEC 15948), a sequence of chunks:
+//  4 bytes: size of the content
+//  4 bytes: type
+//  content
+//  4 bytes: CRC-32 of the type and the content, only verified for the metadata
+// The metadata is in the chunks:
+//  "eXIf": the EXIF block, starting with the TIFF header
+//  "iTXt": the XMP packet, if the keyword is "XML:com.adobe.xmp"; a compressed one is ignored
+//
+int EXIFInfo::parseFromPNGFile(EXIFSource& source) {
+	static const char XMP_KEYWORD[] = "XML:com.adobe.xmp"; // stored with its terminator
+	const uint32_t XMP_TEXT_START = sizeof(XMP_KEYWORD) + 2; // the compression flag and method follow the keyword
+	const uint32_t MAX_XMP_HEADER = 4096; // of all that precedes the packet in its chunk
+	MetadataBlocks blocks;
+	const uint64_t fileSize(source.GetSize());
+	uint64_t position(sizeof(PNG_SIGNATURE));
+	std::vector<uint8_t> header;
+	for (unsigned i=0; i<MetadataBlocks::MAX_CHUNKS && ReadSource(source, position, 8, header); ++i) {
+		const uint32_t size(EntryParser::parse32(header.data(), false));
+		const MetadataBlocks::Block block = {position + 8, size, EntryParser::parse32(&header[4], false)};
+		if (block.type == ChunkType("IEND") || (uint64_t)size + 12 > fileSize - position)
 			break;
-		int ret(box.Read(source, maxSize, decompressor, userData, data));
-		if (ret == PARSE_SUCCESS)
-			maxSize -= (uint32_t)data.size();
-		if (ret == PARSE_SUCCESS && (ret=parseFromXMPSegmentXML((const char*)data.data(), (unsigned)data.size())) == PARSE_SUCCESS)
-			Fields |= FIELD_XMP;
+		if (block.type == ChunkType("eXIf"))
+			MetadataBlocks::Add(blocks.exifs, block);
 		else
-			setError(ret);
-		SetFieldIf(FIELD_ID_CompressedXMP, ret == PARSE_COMPRESSED_DATA);
+		if (block.type == ChunkType("iTXt") && size >= XMP_TEXT_START &&
+			ReadSource(source, block.offset, XMP_TEXT_START, header) &&
+			std::equal(XMP_KEYWORD, XMP_KEYWORD + sizeof(XMP_KEYWORD), header.begin()) && header[sizeof(XMP_KEYWORD)] == 0)
+			MetadataBlocks::Add(blocks.xmps, block);
+		position += (uint64_t)size + 12;
 	}
-#endif // TINYEXIF_NO_XMP_SUPPORT
-	return (Fields & FIELD_ALL) ? (int)PARSE_SUCCESS : error;
+
+	const auto read = [&](const MetadataBlocks::Block& block, uint32_t maxSize, std::vector<uint8_t>& data) -> int {
+		const bool isXMP(block.type == ChunkType("iTXt"));
+		std::vector<uint8_t> crc;
+		if (block.Read(source, isXMP ? maxSize + MAX_XMP_HEADER : maxSize, data) != PARSE_SUCCESS ||
+			!ReadSource(source, block.offset + block.size, 4, crc) ||
+			EntryParser::parse32(crc.data(), false) != PNGCRC32(block.type, data))
+			return PARSE_CORRUPT_DATA;
+		if (!isXMP)
+			return PARSE_SUCCESS;
+		// the packet follows a language tag and a translated keyword, each with a terminator
+		std::vector<uint8_t>::iterator text(data.begin() + XMP_TEXT_START);
+		for (int i=0; i<2; ++i) {
+			if ((text=std::find(text, data.end(), (uint8_t)0)) == data.end())
+				return PARSE_CORRUPT_DATA;
+			++text;
+		}
+		data.erase(data.begin(), text);
+		return data.empty() || data.size() > maxSize ? PARSE_CORRUPT_DATA : PARSE_SUCCESS;
+	};
+	return parseFromBlocks(blocks, read, &EXIFInfo::parseFromTIFFBlock);
+}
+
+//
+// Parse a WebP file (RFC 9649), a RIFF container:
+//  4 bytes: "RIFF"
+//  4 bytes: size of what follows, little-endian as all the sizes
+//  4 bytes: "WEBP"
+// followed by a sequence of chunks:
+//  4 bytes: type
+//  4 bytes: size of the content
+//  content, and a padding byte if its size is odd
+// The metadata is in the chunks:
+//  "EXIF": the EXIF block, which some writers start with the "Exif\0\0" of a JPEG segment
+//  "XMP ": the XMP packet
+//
+int EXIFInfo::parseFromWebPFile(EXIFSource& source) {
+	std::vector<uint8_t> header;
+	if (!ReadSource(source, 4, 4, header))
+		return PARSE_CORRUPT_DATA;
+	// a file cut short, or with a wrong size, is read as far as it goes
+	const uint64_t end(std::min(source.GetSize(), (uint64_t)EntryParser::parse32(header.data(), true) + 8));
+	uint64_t position(12);
+	if (end < position)
+		return PARSE_CORRUPT_DATA;
+	MetadataBlocks blocks;
+	for (unsigned i=0; i<MetadataBlocks::MAX_CHUNKS && position + 8 <= end && ReadSource(source, position, 8, header); ++i) {
+		const uint32_t size(EntryParser::parse32(&header[4], true));
+		const MetadataBlocks::Block block = {position + 8, size, EntryParser::parse32(header.data(), false)};
+		if (size > end - block.offset)
+			break;
+		if (block.type == ChunkType("EXIF"))
+			MetadataBlocks::Add(blocks.exifs, block);
+		else
+		if (block.type == ChunkType("XMP "))
+			MetadataBlocks::Add(blocks.xmps, block);
+		position = block.offset + size + (size & 1);
+	}
+
+	const auto read = [&source](const MetadataBlocks::Block& block, uint32_t maxSize, std::vector<uint8_t>& data) {
+		return block.Read(source, maxSize, data);
+	};
+	return parseFromBlocks(blocks, read, &EXIFInfo::parseFromEXIFBlock);
 }
 
 //
@@ -2043,11 +2290,29 @@ struct ParseXMP {
 	// fetch a property from the first description where its text can be parsed;
 	// leaves 'value' untouched if there is none
 	template <typename T>
-	static bool Value(const tinyxml2::XMLElement* document, const char* name, T& value) {
+	static bool Value(const tinyxml2::XMLElement* document, const std::string& name, T& value) {
 		for (; document != NULL; document = Next(document)) {
-			const char* const szText(Text(document, name));
+			const char* const szText(Text(document, name.c_str()));
 			if (szText != NULL && Parse(szText, value))
 				return true;
+		}
+		return false;
+	}
+	// same as previous function but for a number that must be positive
+	static bool PositiveValue(const tinyxml2::XMLElement* document, const std::string& name, double& value) {
+		double number(0);
+		return Value(document, name, number) && AssignPositiveFinite(value, number);
+	}
+	// true if any of the descriptions has a property whose name starts with the given prefix
+	static bool HasPrefix(const tinyxml2::XMLElement* document, const char* prefix) {
+		const size_t length(strlen(prefix));
+		for (; document != NULL; document = Next(document)) {
+			for (const tinyxml2::XMLAttribute* it(document->FirstAttribute()); it != NULL; it = it->Next())
+				if (0 == strncmp(it->Name(), prefix, length))
+					return true;
+			for (const tinyxml2::XMLElement* it(document->FirstChildElement()); it != NULL; it = it->NextSiblingElement())
+				if (0 == strncmp(it->Name(), prefix, length))
+					return true;
 		}
 		return false;
 	}
@@ -2077,18 +2342,19 @@ struct ParseXMP {
 	// with no digits at all or with other text after them, is reported as absent instead
 	// of as a zero or as the digits alone; strtoull, not strtoul, is used so the range
 	// check is meaningful where unsigned long is only 32 bits wide.
-	// note UINT32_MAX doubles as the "absent" sentinel of seven fields fed from here -
-	// Distortion.DewarpFlag and the six GPano pixel counts - so for those a saturated
-	// value reads back as absent through their hasXxx(); fail-safe, but not distinguishable.
+	// note UINT32_MAX doubles as the "absent" sentinel of eight fields fed from here -
+	// Distortion.DewarpFlag, GeoLocation.RtkFlag, and the six GPano pixel counts - so for
+	// those a saturated value reads back as absent through their hasXxx(); fail-safe, but
+	// not distinguishable.
 	//
 	// The double overload above has the same collision with its own sentinel: strtod
 	// parses "1.7976931348623157e308" to exactly DBL_MAX, which clear() uses to mean
 	// absent, so an XMP file carrying that literal sets the field and still reads back
 	// as absent through hasAltitude(), hasRelativeAltitude(), hasOrientation() (Roll,
-	// Pitch and Yaw), hasPosePitchDegrees(), hasPoseRollDegrees() and
+	// Pitch and Yaw), hasSpeed(), hasPosePitchDegrees(), hasPoseRollDegrees() and
 	// hasPoseHeadingDegrees() - every DBL_MAX-sentinelled accessor this path can feed;
-	// hasLatLon() and hasSpeed() also use DBL_MAX but are fed from EXIF rationals and
-	// floats, neither of which can produce it. HasField()/GetFields() report it present,
+	// the others are fed from EXIF rationals, which can not produce it.
+	// HasField()/GetFields() report it present,
 	// so the two presence APIs disagree on this one input. The sentinels are part of
 	// the public contract of those accessors and cannot be changed without breaking
 	// every existing caller, so this is documented rather than fixed; HasField() is
@@ -2126,32 +2392,34 @@ struct ParseXMP {
 		value = szText;
 		return true;
 	}
+	// parse a list of exactly N numbers separated by commas; one malformed item invalidates
+	// the whole list, so that the fields it feeds stay absent instead of half populated
+	template <size_t N>
+	static bool Parse(const char* szText, double (&values)[N]) {
+		double parsed[N];
+		for (size_t i=0; i<N; ++i) {
+			const char* const szComma(strchr(szText, ','));
+			// the last item, and only it, has no comma after it
+			if ((szComma == NULL) != (i == N-1))
+				return false;
+			const std::string item(szComma != NULL ? std::string(szText, szComma) : std::string(szText));
+			if (!Tools::strToDouble(item.c_str(), parsed[i]))
+				return false;
+			if (szComma != NULL)
+				szText = szComma + 1;
+		}
+		std::copy(parsed, parsed + N, values);
+		return true;
+	}
 	// the DewarpData string has the following format:
 	// date;Fx,Fy,Cx,Cy,K1,K2,P1,P2,K3
-	// , where Fx, Fy are focal lengths in pixels, Cx, Cy are optical center offsets from the image center in pixels;
-	// one malformed item invalidates the whole list, so that the distortion fields stay
-	// absent instead of half populated
-	static bool Parse(const char* szText, std::vector<double>& params) {
-		const char* const szParams(strchr(szText, ';'));
-		if (szParams == NULL)
-			return false;
-		std::vector<double> values;
-		std::stringstream ss(szParams + 1);
-		std::string item;
-		while (std::getline(ss, item, ',')) {
-			// strtod, not std::stod: this is attacker controlled XMP text and
-			// std::stod throws on a non-numeric or an out-of-range item, an exception
-			// nothing between here and parseFrom() catches - it would abort the
-			// process instead of returning one of the documented error codes
-			double value(0);
-			if (values.size() == 9 || !Tools::strToDouble(item.c_str(), value))
-				return false;
-			values.push_back(value);
-		}
-		if (values.size() != 9)
-			return false;
-		params.swap(values);
-		return true;
+	// , where Fx, Fy are focal lengths in pixels, Cx, Cy are optical center offsets from the image center in pixels
+	struct DewarpData {
+		double values[9];
+	};
+	static bool Parse(const char* szText, DewarpData& data) {
+		const char* const szValues(strchr(szText, ';'));
+		return szValues != NULL && Parse(szValues + 1, data.values);
 	}
 	// true if the given mime type names a video; mime types are case insensitive
 	static bool IsVideoMime(const std::string& mime) {
@@ -2257,42 +2525,69 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 		SetFieldIf(FIELD_ID_ResolutionUnit, ParseXMP::Value(document, "tiff:ResolutionUnit", ResolutionUnit));
 	}
 
+	const auto setDistortion = [this](double k1, double k2, double p1, double p2, double k3) {
+		Distortion.K1 = k1;
+		Distortion.K2 = k2;
+		Distortion.P1 = p1;
+		Distortion.P2 = p2;
+		Distortion.K3 = k3;
+		SetField(FIELD_ID_Distortion_K1);
+		SetField(FIELD_ID_Distortion_K2);
+		SetField(FIELD_ID_Distortion_P1);
+		SetField(FIELD_ID_Distortion_P2);
+		SetField(FIELD_ID_Distortion_K3);
+	};
+
 	// Try parsing the XMP content for supported maker's info.
-	if (0 == strcasecmp(Make.c_str(), "DJI") || ParseXMP::IsAbout(document, "DJI Meta Data")) {
-		// the absolute altitude needs a GPS fix, and without one DJI marks it invalid
+	// Autel writes the properties of DJI under a prefix of its own, still about "DJI Meta Data",
+	// so the prefix is looked for first; also when the maker is unknown, as in a JPEG with the
+	// XMP before the EXIF
+	const bool isAutel(0 == strcasecmp(Make.c_str(), "Autel Robotics") || 0 == strcasecmp(Make.c_str(), "Autel"));
+	std::string drone; // prefix of the drone properties, empty if there are none
+	if ((isAutel || Make.empty()) && ParseXMP::HasPrefix(document, "drone:"))
+		drone = "drone:";
+	else
+	if (0 == strcasecmp(Make.c_str(), "DJI") || ParseXMP::IsAbout(document, "DJI Meta Data"))
+		drone = "drone-dji:";
+	if (!drone.empty()) {
+		// the absolute altitude needs a GPS fix, and without one the drone marks it invalid
 		// through GpsStatus, as EXIF does through GPSStatus 'V'
 		std::string gpsStatus;
-		if (!ParseXMP::Value(document, "drone-dji:GpsStatus", gpsStatus) || 0 != strcasecmp(gpsStatus.c_str(), "Invalid"))
-			SetFieldIf(FIELD_ID_GeoLocation_Altitude, ParseXMP::Value(document, "drone-dji:AbsoluteAltitude", GeoLocation.Altitude));
-		SetFieldIf(FIELD_ID_GeoLocation_RelativeAltitude, ParseXMP::Value(document, "drone-dji:RelativeAltitude", GeoLocation.RelativeAltitude));
-		SetFieldIf(FIELD_ID_GeoLocation_RollDegree, ParseXMP::Value(document, "drone-dji:GimbalRollDegree", GeoLocation.RollDegree));
-		SetFieldIf(FIELD_ID_GeoLocation_PitchDegree, ParseXMP::Value(document, "drone-dji:GimbalPitchDegree", GeoLocation.PitchDegree));
-		SetFieldIf(FIELD_ID_GeoLocation_YawDegree, ParseXMP::Value(document, "drone-dji:GimbalYawDegree", GeoLocation.YawDegree));
-		SetFieldIf(FIELD_ID_Calibration_FocalLength, ParseXMP::Value(document, "drone-dji:CalibratedFocalLength", Calibration.FocalLength));
-		SetFieldIf(FIELD_ID_Calibration_OpticalCenterX, ParseXMP::Value(document, "drone-dji:CalibratedOpticalCenterX", Calibration.OpticalCenterX));
-		SetFieldIf(FIELD_ID_Calibration_OpticalCenterY, ParseXMP::Value(document, "drone-dji:CalibratedOpticalCenterY", Calibration.OpticalCenterY));
+		if (!ParseXMP::Value(document, drone + "GpsStatus", gpsStatus) || 0 != strcasecmp(gpsStatus.c_str(), "Invalid"))
+			SetFieldIf(FIELD_ID_GeoLocation_Altitude, ParseXMP::Value(document, drone + "AbsoluteAltitude", GeoLocation.Altitude));
+		SetFieldIf(FIELD_ID_GeoLocation_RelativeAltitude, ParseXMP::Value(document, drone + "RelativeAltitude", GeoLocation.RelativeAltitude));
+		SetFieldIf(FIELD_ID_GeoLocation_RollDegree, ParseXMP::Value(document, drone + "GimbalRollDegree", GeoLocation.RollDegree));
+		SetFieldIf(FIELD_ID_GeoLocation_PitchDegree, ParseXMP::Value(document, drone + "GimbalPitchDegree", GeoLocation.PitchDegree));
+		SetFieldIf(FIELD_ID_GeoLocation_YawDegree, ParseXMP::Value(document, drone + "GimbalYawDegree", GeoLocation.YawDegree));
+		// the calibration is only read from the properties of DJI, which stores it in pixels
+		if (drone == "drone-dji:") {
+			SetFieldIf(FIELD_ID_Calibration_FocalLength, ParseXMP::Value(document, "drone-dji:CalibratedFocalLength", Calibration.FocalLength));
+			SetFieldIf(FIELD_ID_Calibration_OpticalCenterX, ParseXMP::Value(document, "drone-dji:CalibratedOpticalCenterX", Calibration.OpticalCenterX));
+			SetFieldIf(FIELD_ID_Calibration_OpticalCenterY, ParseXMP::Value(document, "drone-dji:CalibratedOpticalCenterY", Calibration.OpticalCenterY));
+		}
 		// flight speed: the DJI MakerNote has it at binary precision and wins in either
 		// segment order, as it overwrites while this XMP text only fills in a missing one
 		if (!HasField(FIELD_ID_GeoLocation_SpeedX))
-			SetFieldIf(FIELD_ID_GeoLocation_SpeedX, ParseXMP::Value(document, "drone-dji:FlightXSpeed", GeoLocation.SpeedX));
+			SetFieldIf(FIELD_ID_GeoLocation_SpeedX, ParseXMP::Value(document, drone + "FlightXSpeed", GeoLocation.SpeedX));
 		if (!HasField(FIELD_ID_GeoLocation_SpeedY))
-			SetFieldIf(FIELD_ID_GeoLocation_SpeedY, ParseXMP::Value(document, "drone-dji:FlightYSpeed", GeoLocation.SpeedY));
+			SetFieldIf(FIELD_ID_GeoLocation_SpeedY, ParseXMP::Value(document, drone + "FlightYSpeed", GeoLocation.SpeedY));
 		if (!HasField(FIELD_ID_GeoLocation_SpeedZ))
-			SetFieldIf(FIELD_ID_GeoLocation_SpeedZ, ParseXMP::Value(document, "drone-dji:FlightZSpeed", GeoLocation.SpeedZ));
-		SetFieldIf(FIELD_ID_Distortion_DewarpFlag, ParseXMP::Value(document, "drone-dji:DewarpFlag", Distortion.DewarpFlag));
-		// DewarpData lands in a local: the fields it feeds are marked where they are written
-		std::vector<double> distortionParams;
-		if (ParseXMP::Value(document, "drone-dji:DewarpData", distortionParams)) {
-			Distortion.K1 = distortionParams[4];
-			Distortion.K2 = distortionParams[5];
-			Distortion.P1 = distortionParams[6];
-			Distortion.P2 = distortionParams[7];
-			Distortion.K3 = distortionParams[8];
-			SetField(FIELD_ID_Distortion_K1);
-			SetField(FIELD_ID_Distortion_K2);
-			SetField(FIELD_ID_Distortion_P1);
-			SetField(FIELD_ID_Distortion_P2);
-			SetField(FIELD_ID_Distortion_K3);
+			SetFieldIf(FIELD_ID_GeoLocation_SpeedZ, ParseXMP::Value(document, drone + "FlightZSpeed", GeoLocation.SpeedZ));
+		SetFieldIf(FIELD_ID_Distortion_DewarpFlag, ParseXMP::Value(document, drone + "DewarpFlag", Distortion.DewarpFlag));
+		ParseXMP::DewarpData dewarp;
+		if (ParseXMP::Value(document, drone + "DewarpData", dewarp))
+			setDistortion(dewarp.values[4], dewarp.values[5], dewarp.values[6], dewarp.values[7], dewarp.values[8]);
+		SetFieldIf(FIELD_ID_ShutterType, ParseXMP::Value(document, drone + "ShutterType", ShutterType) && !ShutterType.empty());
+		// the standard deviations are only taken from an RTK fixed solution: with any other they
+		// can be just as small, although the position is less accurate
+		SetFieldIf(FIELD_ID_GeoLocation_RtkFlag, ParseXMP::Value(document, drone + "RtkFlag", GeoLocation.RtkFlag));
+		if (GeoLocation.RtkFlag == 50) {
+			double latitude(0), longitude(0);
+			SetFieldIf(FIELD_ID_GeoLocation_AccuracyXY,
+				ParseXMP::PositiveValue(document, drone + "RtkStdLat", latitude) &&
+				ParseXMP::PositiveValue(document, drone + "RtkStdLon", longitude) &&
+				AssignPositiveFinite(GeoLocation.AccuracyXY, std::hypot(latitude, longitude)));
+			SetFieldIf(FIELD_ID_GeoLocation_AccuracyZ, ParseXMP::PositiveValue(document, drone + "RtkStdHgt", GeoLocation.AccuracyZ));
 		}
 	} else
 	if (0 == strcasecmp(Make.c_str(), "senseFly") || 0 == strcasecmp(Make.c_str(), "Sentera")) {
@@ -2302,8 +2597,6 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 			GeoLocation.PitchDegree = Tools::NormD180(GeoLocation.PitchDegree-90.0);
 		}
 		SetFieldIf(FIELD_ID_GeoLocation_YawDegree, ParseXMP::Value(document, "Camera:Yaw", GeoLocation.YawDegree));
-		SetFieldIf(FIELD_ID_GeoLocation_AccuracyXY, ParseXMP::Value(document, "Camera:GPSXYAccuracy", GeoLocation.AccuracyXY));
-		SetFieldIf(FIELD_ID_GeoLocation_AccuracyZ, ParseXMP::Value(document, "Camera:GPSZAccuracy", GeoLocation.AccuracyZ));
 	} else
 	if (0 == strcasecmp(Make.c_str(), "PARROT")) {
 		SetFieldIf(FIELD_ID_GeoLocation_RollDegree, ParseXMP::Value(document, "Camera:Roll", GeoLocation.RollDegree)) ||
@@ -2317,6 +2610,16 @@ int EXIFInfo::parseFromXMPSegmentXML(const char* szXML, unsigned len) {
 		SetFieldIf(FIELD_ID_GeoLocation_YawDegree, ParseXMP::Value(document, "drone-parrot:CameraYawDegree", GeoLocation.YawDegree));
 		SetFieldIf(FIELD_ID_GeoLocation_RelativeAltitude, ParseXMP::Value(document, "Camera:AboveGroundAltitude", GeoLocation.RelativeAltitude));
 	}
+	// the accuracy and the lens distortion any camera or software, as Pix4D, can write under the
+	// Camera prefix; they only fill in what is still missing
+	if (!HasField(FIELD_ID_GeoLocation_AccuracyXY))
+		SetFieldIf(FIELD_ID_GeoLocation_AccuracyXY, ParseXMP::PositiveValue(document, "Camera:GPSXYAccuracy", GeoLocation.AccuracyXY));
+	if (!HasField(FIELD_ID_GeoLocation_AccuracyZ))
+		SetFieldIf(FIELD_ID_GeoLocation_AccuracyZ, ParseXMP::PositiveValue(document, "Camera:GPSZAccuracy", GeoLocation.AccuracyZ));
+	double distortion[5]; // K1, K2, K3, P1, P2
+	if (!HasField(FIELD_ID_Distortion_K1) && ParseXMP::Value(document, "Camera:PerspectiveDistortion", distortion))
+		setDistortion(distortion[0], distortion[1], distortion[3], distortion[4], distortion[2]);
+
 	// Try parsing the XMP content for spherical (GPano) metadata.
 	// GPano:ProjectionType is parsed once, into the raw spec string; the existing numeric
 	// ProjectionType is derived from it below instead of being parsed independently, so the
@@ -2436,6 +2739,18 @@ bool EXIFInfo::Geolocation_t::hasSpeed() const {
 bool EXIFInfo::Geolocation_t::hasAccuracy() const {
 	return AccuracyXY != 0 && AccuracyZ != 0;
 }
+bool EXIFInfo::Geolocation_t::hasImgDirection() const {
+	return GPSImgDirection != DBL_MAX;
+}
+bool EXIFInfo::Geolocation_t::hasGPSSpeed() const {
+	return GPSSpeed != DBL_MAX;
+}
+bool EXIFInfo::Geolocation_t::hasTrack() const {
+	return GPSTrack != DBL_MAX;
+}
+bool EXIFInfo::Geolocation_t::hasRtkFlag() const {
+	return RtkFlag != UINT32_MAX;
+}
 
 bool EXIFInfo::GPano_t::hasPosePitchDegrees() const {
 	return PosePitchDegrees != DBL_MAX;
@@ -2499,6 +2814,7 @@ void EXIFInfo::clear() {
 	DateTimeDigitized = "";
 	SubSecTimeOriginal= "";
 	Copyright         = "";
+	ShutterType       = "";
 
 	// Shorts / unsigned / double
 	ImageWidth        = 0;
@@ -2561,6 +2877,13 @@ void EXIFInfo::clear() {
 	GeoLocation.AccuracyZ               = 0;
 	GeoLocation.GPSDOP                  = 0;
 	GeoLocation.GPSDifferential         = 0;
+	GeoLocation.GPSImgDirection         = DBL_MAX;
+	GeoLocation.GPSImgDirectionRef      = 0;
+	GeoLocation.GPSSpeed                = DBL_MAX;
+	GeoLocation.GPSSpeedRef             = 0;
+	GeoLocation.GPSTrack                = DBL_MAX;
+	GeoLocation.GPSTrackRef             = 0;
+	GeoLocation.RtkFlag                 = UINT32_MAX;
 	GeoLocation.GPSMapDatum             = "";
 	GeoLocation.GPSTimeStamp            = "";
 	GeoLocation.GPSDateStamp            = "";

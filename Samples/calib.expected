@@ -49,3 +49,4 @@ GeoLocation.SpeedY 0.5 m/s
 GeoLocation.SpeedZ 0 m/s
 GeoLocation.GPSDOP 0
 GeoLocation.GPSDifferential 0
+GeoLocation.RtkFlag 0

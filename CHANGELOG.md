@@ -11,6 +11,49 @@ this project uses [Semantic Versioning](https://semver.org/).
      <version>" form as a transitional fallback, so a tag pushed before the
      rename still works -- but renaming first keeps this file accurate.) -->
 
+## [1.4.0] - 2027-01-01
+
+### Added
+- **PNG files**: `parseFrom()` reads the EXIF (`eXIf` chunk) and the XMP (`iTXt`
+  chunk), before or after the image and without reading it. Their CRC is
+  verified. A compressed XMP is not read.
+- **WebP files**: `parseFrom()` reads the `EXIF` and `XMP ` chunks the same way,
+  also when the EXIF starts with the `"Exif\0\0"` of a JPEG segment.
+- **Autel drones**: altitude, gimbal angles, flight speed, lens distortion and the
+  RTK and shutter fields below, from the XMP properties they store under the
+  prefix `drone:`.
+- **Accuracy of the position** (`GeoLocation.AccuracyXY`, `AccuracyZ`), so far only
+  read from senseFly and Sentera images:
+  - of an RTK fixed solution, from the `RtkStdLat`, `RtkStdLon` and `RtkStdHgt` of
+    DJI and Autel. With any other `RtkFlag` they are ignored, as they can be just
+    as small although the position is less accurate;
+  - from the EXIF `GPSHPositioningError`, which is horizontal only: `hasAccuracy()`
+    is then false, as it wants both, and `HasField()` tells;
+  - from `Camera:GPSXYAccuracy` and `Camera:GPSZAccuracy`, for any camera.
+
+  The RTK one wins over the other two, and of these, the first that is parsed.
+- **GPS direction and speed** from EXIF: `GeoLocation.GPSImgDirection`, `GPSTrack` and
+  `GPSSpeed`, the last converted to m/s, with their references `GPSImgDirectionRef`,
+  `GPSTrackRef` and `GPSSpeedRef`, and `hasImgDirection()`, `hasTrack()` and
+  `hasGPSSpeed()`.
+- `GeoLocation.RtkFlag`, with `hasRtkFlag()`, and `ShutterType`, from the XMP of DJI
+  and Autel drones.
+- Lens distortion from the Pix4D `Camera:PerspectiveDistortion`, if there is no
+  `DewarpData`.
+- A `FieldID` for each new field.
+
+### Changed
+- `parseFrom()` succeeds on PNG and WebP files, for which it returned
+  `PARSE_INVALID_JPEG`. A program that also passed it such files now gets their
+  metadata, `Orientation` included.
+- An accuracy that is zero or negative is left absent.
+- **The ABI version of the shared library is 3**, as `EXIFInfo` has new members:
+  `libTinyEXIF.so.3` on Linux, `libTinyEXIF.3.dylib` on macOS, `TinyEXIF-3.dll` with
+  MSVC on Windows. Programs built with an earlier header must be rebuilt.
+
+### Fixed
+- A `DewarpData` list that ends with a comma is malformed, and no longer accepted.
+
 ## [1.3.0] - 2026-12-26
 
 ### Added

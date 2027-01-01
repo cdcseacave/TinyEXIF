@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import sys
 
-SAMPLE_EXTS = ('.jpg', '.tif', '.jxl')
+SAMPLE_EXTS = ('.jpg', '.tif', '.jxl', '.png', '.webp')
 BASELINE_EXT = '.expected'
 
 # A legitimate sample parses in ~10ms on this machine; 30s gives a huge margin for a slow or
